@@ -285,3 +285,21 @@ header nav button.picked:hover{background:#e3e3e6}
 #desk:has(#mapPair) .composer textarea{height:clamp(52px,9vh,80px)}
 
 .promptHeader:has(#context[hidden]):has(#clearMapSelection[hidden]){display:none}
+
+#chatIntro[hidden]{display:none}
+.codexTurn{margin:0 0 18px}
+.codexReply{min-width:0;overflow-wrap:anywhere}
+.codexReply p{margin:7px 0}
+.codexReply small,.codexPending,.codexEmpty p{color:#516074}
+.codexError{color:#9e2832}
+.codexFiles{margin:9px 0;font-size:12px;color:#475366}
+.codexFiles summary{cursor:pointer;line-height:1.5}
+.codexEditList{display:grid;gap:5px;margin:9px 0}
+.codexEditList .record{display:grid;gap:3px;justify-content:start;min-width:0;white-space:normal;overflow-wrap:anywhere;background:#f6f6f7;border:1px solid var(--rule);border-radius:8px;text-align:left}
+.codexEditList .record small{display:block}
+.codexEditList .record:disabled{opacity:.62}
+.codexInlineDiff{padding:10px;margin-top:8px;border:1px solid var(--rule);border-radius:9px;background:#fafafb}
+.codexInlineDiff .codebox{overflow:auto;max-height:240px}
+.codexInlineDiff .preview{padding:4px 0;overflow:hidden}
+.codexInlineActions{flex-wrap:wrap;margin-top:8px}
+.codexInlineConfirm{font-size:12px;margin:8px 0}

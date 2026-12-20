@@ -6,6 +6,7 @@ final class Workspace: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
     var view: WKWebView!
     var folder: URL?
     var busy = false
+    var chatBusy = false
     var loginProcess: Process?
     var mapProcess: Process?
     var mapCancelRequested = false
@@ -65,7 +66,7 @@ final class Workspace: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
         if confirmingExit {return false}
         confirmingExit=true
         defer {confirmingExit=false}
-        if busy && loginProcess == nil && mapProcess == nil {
+        if chatBusy || (busy && loginProcess == nil && mapProcess == nil) {
             NSSound.beep()
             return false
         }
@@ -121,7 +122,8 @@ final class Workspace: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
             cancelMap()
             replyHandler("{\"data\":{}}",nil);return
         }
-        guard !busy && !closing else {replyHandler(nil,"请等上一步完成。");return}
+        let chatAction = ["ask","project_ask","project_propose_auto"].contains(action)
+        guard !busy && !closing && !(chatAction && chatBusy) else {replyHandler(nil,"请等上一步完成。");return}
         let candidate:URL?
         if action=="choose" {
             let chooser=NSOpenPanel()
@@ -152,7 +154,7 @@ final class Workspace: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
         task.standardError=FileHandle.nullDevice
         do {try task.run()}
         catch {replyHandler(nil,"无法启动本地助手。");return}
-        busy=true
+        if chatAction {chatBusy=true} else {busy=true}
         if action=="switch_account" {loginProcess=task}
         if action=="map_enhance" {mapProcess=task;mapCancelRequested=false}
         DispatchQueue.global(qos:.userInitiated).async {
@@ -203,6 +205,12 @@ final class Workspace: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
                 opened=candidate
             } else {opened=nil}
             DispatchQueue.main.async {
+                if chatAction {
+                    self.chatBusy=false
+                    if let text=reply {replyHandler(text,nil)}
+                    else {replyHandler(nil,"Codex 请求未完成。请检查网络或本机工具后重试。")}
+                    return
+                }
                 self.busy=false
                 if let opened=opened {self.folder=opened}
                 self.loginProcess=nil

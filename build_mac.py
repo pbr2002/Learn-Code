@@ -29,7 +29,7 @@ with tempfile.TemporaryDirectory(dir=dest) as d:
         plistlib.dump(dict(CFBundleIdentifier='io.github.pbr2002.CodeTrail',CFBundleName='Learn Code', CFBundleDisplayName='Learn Code',
             CFBundleExecutable='CodeTrail',CFBundleIconFile='AppIcon',CFBundlePackageType='APPL',
             NSHighResolutionCapable=True,NSPrincipalClass='NSApplication',LSMinimumSystemVersion='13.0',
-            LSMultipleInstancesProhibited=True,CFBundleVersion='93',CFBundleShortVersionString='0.7.1'),out)
+            LSMultipleInstancesProhibited=True,CFBundleVersion='94',CFBundleShortVersionString='0.7.2'),out)
     for f in ['desk.py','atlas.py','analysis_jobs.py','analysis_scope.py','source_flow.py','function_impact.py','local_checks.py','coach.py','codex_account.py','changes.py','LICENSE']:shutil.copyfile(root/f,resources/f)
     for license_name in ('Acorn-LICENSE','Babel-Parser-LICENSE'):
         shutil.copyfile(ui/'vendor'/license_name,resources/license_name)

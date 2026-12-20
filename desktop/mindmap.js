@@ -1742,7 +1742,7 @@ function drawGraph(data,projectData,coverageActions){
       answers.set(id,state);feedback(state);remember(true)
       $('quizFeedback').scrollIntoView({block:'nearest'})
     }
-    if($('chat').firstElementChild===coach)$('chat').scrollTop=0
+    if(mode==='ask'&&!$('chatTurns').children.length)$('chat').scrollTop=0
   }
   function routeStatus(){
     const step=routeSteps[routeIndex]
