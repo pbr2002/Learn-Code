@@ -11,7 +11,7 @@ final class StudyWindow: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         let appItem = NSMenuItem()
         menu.addItem(appItem)
         let appMenu = NSMenu()
-        appMenu.addItem(withTitle:"退出 CodeTrail",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q")
+        appMenu.addItem(withTitle:"退出 Learn Code",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q")
         appItem.submenu=appMenu
         let editItem=NSMenuItem()
         menu.addItem(editItem)
@@ -27,7 +27,7 @@ final class StudyWindow: NSObject, NSApplicationDelegate, WKNavigationDelegate, 
         page.navigationDelegate = self
         window = NSWindow(contentRect: NSRect(x:0,y:0,width:1200,height:780),
                           styleMask:[.titled,.closable,.resizable,.miniaturizable], backing:.buffered, defer:false)
-        window.title = "CodeTrail Learn · 本地阅读"
+        window.title = "Learn Code · 本地阅读"
         window.isReleasedWhenClosed = false
         window.contentView = page
         if let frame = NSScreen.main?.visibleFrame {

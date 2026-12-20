@@ -5,8 +5,12 @@ final class Workspace: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
     var window: NSWindow!
     var view: WKWebView!
     var folder: URL?
+    private let changeSession = UUID().uuidString.replacingOccurrences(of:"-",with:"").lowercased()
     var busy = false
     var chatBusy = false
+    var chatProcess: Process?
+    var chatIdentifier: String?
+    var chatStopping = false
     var loginProcess: Process?
     var mapProcess: Process?
     var mapCancelRequested = false
@@ -122,8 +126,28 @@ final class Workspace: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
             cancelMap()
             replyHandler("{\"data\":{}}",nil);return
         }
-        let chatAction = ["ask","project_ask","project_propose_auto"].contains(action)
+        if action=="stop_chat" {
+            let identifier=item["chatRequest"] as? String
+            guard let p=chatProcess,identifier != nil,identifier == chatIdentifier,p.isRunning else {
+                replyHandler("{\"data\":{\"stopped\":false}}",nil);return
+            }
+            if !chatStopping {
+                chatStopping=true
+                p.terminate()
+            }
+            replyHandler("{\"data\":{\"stopped\":true}}",nil);return
+        }
+        let chatAction = ["chat_optimize","ask","propose","project_ask","project_propose","project_propose_auto","continue_project"].contains(action)
+        if chatAction && action != "chat_optimize" {item["chat_workflow_required"]=true}
         guard !busy && !closing && !(chatAction && chatBusy) else {replyHandler(nil,"请等上一步完成。");return}
+        // One-window, in-memory authorization. A reopened preview cannot replay it.
+        item.removeValue(forKey:"native_change_session")
+        if action=="project_propose_auto" || action=="apply_auto_ticket" || action=="undo_auto_batch" {
+            item["native_change_session"]=changeSession
+        }
+        if action=="apply_auto_ticket" || action=="undo_auto_batch" {
+            guard !chatBusy else {replyHandler(nil,"请等 Codex 执行结束。");return}
+        }
         let candidate:URL?
         if action=="choose" {
             let chooser=NSOpenPanel()
@@ -154,8 +178,9 @@ final class Workspace: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
         task.standardError=FileHandle.nullDevice
         do {try task.run()}
         catch {replyHandler(nil,"无法启动本地助手。");return}
-        if chatAction {chatBusy=true} else {busy=true}
-        if action=="switch_account" {loginProcess=task}
+        let chatID = chatAction && (item["chat_stream"] as? Bool)==true ? item["chatRequest"] as? String : nil
+        if chatAction {chatBusy=true;chatProcess=task;chatIdentifier=chatID;chatStopping=false} else {busy=true}
+        if action=="switch_account" || action=="stream_login" || action=="probe_login" {loginProcess=task}
         if action=="map_enhance" {mapProcess=task;mapCancelRequested=false}
         DispatchQueue.global(qos:.userInitiated).async {
             var result:String?
@@ -164,7 +189,7 @@ final class Workspace: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
                 try source.fileHandleForWriting.close()
                 var data=Data()
                 let reader=output.fileHandleForReading
-                if action=="map_enhance" {
+                if action=="map_enhance" || chatID != nil {
                     // NDJSON frames can span pipe reads. Only pass data to the page.
                     while true {
                         let chunk=reader.availableData
@@ -174,11 +199,34 @@ final class Workspace: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
                             let line=Data(data[..<end])
                             data.removeSubrange(...end)
                             if let frame=try? JSONSerialization.jsonObject(with:line) as? [String:Any],
-                               let progress=frame["progress"] as? [String:Any] {
+                               action=="map_enhance", let progress=frame["progress"] as? [String:Any] {
                                 DispatchQueue.main.async {
                                     guard self.mapProcess === task, !self.mapCancelRequested else {return}
                                     self.view.callAsyncJavaScript("window.mapProgress?.(state)",
                                         arguments:["state":progress],in:nil,in:.page,completionHandler:nil)
+                                }
+                            } else if let id=chatID,
+                                      let frame=try? JSONSerialization.jsonObject(with:line) as? [String:Any],
+                                      frame["chatPreview"] != nil {
+                                guard (action=="ask" || action=="project_ask"),
+                                      (item["source_consent"] as? Bool)==true,
+                                      let text=frame["chatPreview"] as? String,!text.isEmpty,text.count<=800 else {continue}
+                                DispatchQueue.main.async {
+                                    guard self.chatProcess === task,!self.chatStopping else {return}
+                                    self.view.callAsyncJavaScript("window.codexPublicPreview?.(id,text)",
+                                        arguments:["id":id,"text":text],in:nil,in:.page,completionHandler:nil)
+                                }
+                            } else if let id=chatID,
+                                      let frame=try? JSONSerialization.jsonObject(with:line) as? [String:Any],
+                                      frame["chatProgress"] != nil {
+                                guard let phase=frame["chatProgress"] as? String,
+                                      ["preparing","source_context","text_context","connecting","waiting","running",
+                                       "read_started","read_finished","read_failed","tool_started","tool_finished","tool_failed",
+                                       "turn_finished","validating","reused_result","stream_fallback","project_list","project_search","project_read","project_sources_delivered"].contains(phase) else {continue}
+                                DispatchQueue.main.async {
+                                    guard self.chatProcess === task,!self.chatStopping else {return}
+                                    self.view.callAsyncJavaScript("window.codexProgress?.(id,phase)",
+                                        arguments:["id":id,"phase":phase],in:nil,in:.page,completionHandler:nil)
                                 }
                             } else {result=String(data:line,encoding:.utf8)}
                         }
@@ -206,8 +254,10 @@ final class Workspace: NSObject, NSApplicationDelegate, WKNavigationDelegate, WK
             } else {opened=nil}
             DispatchQueue.main.async {
                 if chatAction {
-                    self.chatBusy=false
+                    let stopped=self.chatStopping
+                    self.chatBusy=false;self.chatProcess=nil;self.chatIdentifier=nil;self.chatStopping=false
                     if let text=reply {replyHandler(text,nil)}
+                    else if stopped {replyHandler("{\"data\":{\"cancelled\":true}}",nil)}
                     else {replyHandler(nil,"Codex 请求未完成。请检查网络或本机工具后重试。")}
                     return
                 }

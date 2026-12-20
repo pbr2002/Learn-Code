@@ -26,34 +26,6 @@ function scopeHint(){
   if(page==='edit'&&mode==='propose'&&recordFocus)return '项目范围 · 优先 '+recordFocus+' · 先确认文件'
   return ''
 }
-async function confirmFiles(question,selection,focus){
-  const workspace=project.workspace
-  const exclude=[...openFiles.entries()].filter(([,t])=>t.draft!==t.saved.text).map(([name])=>name)
-  const args={question,exclude,focus,...selection}
-  const data=await api('candidates',args)
-  const rows=data.files
-  if(recordFocus&&!rows.some(r=>r.name===recordFocus))
-    throw Error('记录对应文件无法整份发送。请打开当前文件，选中相关代码。')
-  const explicit=rows.find(r=>question.toLowerCase().includes(base(r.name).toLowerCase()))
-  const first=rows.findIndex(r=>r.name===(recordFocus||explicit?.name||focus))
-  const list=rows.map((r,i)=>'<div class="candidate"><label><input type="checkbox" data-pick="'+i+'" '+(i===(first<0?0:first)?'checked':'')+'><span>'+esc(r.name)+'</span><small>'+r.text.length+' 字符</small></label><details><summary>查看原文</summary><pre class="sourcePeek">'+esc(r.text)+'</pre></details></div>').join('')
-  modal('确认讲解范围','<p class="requestText">'+esc(question)+'</p><p>仅将本次问题、同一讲解对话中的近期上下文、勾选的相对路径及完整源码发送给 Codex。请检查是否包含公司机密。未保存的文件已排除。</p>'+
-    (focus&&first<0?'<p>当前文件未入选，可能过大、含敏感内容或有草稿。</p>':'')+
-    '<div class="pickList">'+list+'</div><small id="pickCount"></small>',()=>{
-      const selected=Object.create(null)
-      for(const i of picked())selected[rows[i].name]=rows[i].sha
-      if(project?.workspace===workspace)runCodexTurn('ask',question,'project_ask',{...args,workspace:data.workspace,selected},Object.keys(selected))
-    },'确认发送')
-  const picked=()=>[...$('body').querySelectorAll('[data-pick]:checked')].map(b=>+b.dataset.pick)
-  const update=()=>{
-    const ids=picked()
-    $('pickCount').textContent='已选 '+ids.length+' / '+rows.length+' 份文件'
-    $('ok').disabled=!ids.length
-  }
-  $('pickCount').previousElementSibling.onchange=update
-  update()
-}
-
 function buildIndex(files){
   const symbols=indexProject(files)
   return {files,symbols}

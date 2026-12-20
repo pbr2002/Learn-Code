@@ -29,8 +29,8 @@ with tempfile.TemporaryDirectory(dir=dest) as d:
         plistlib.dump(dict(CFBundleIdentifier='io.github.pbr2002.CodeTrail',CFBundleName='Learn Code', CFBundleDisplayName='Learn Code',
             CFBundleExecutable='CodeTrail',CFBundleIconFile='AppIcon',CFBundlePackageType='APPL',
             NSHighResolutionCapable=True,NSPrincipalClass='NSApplication',LSMinimumSystemVersion='13.0',
-            LSMultipleInstancesProhibited=True,CFBundleVersion='94',CFBundleShortVersionString='0.7.2'),out)
-    for f in ['desk.py','atlas.py','analysis_jobs.py','analysis_scope.py','source_flow.py','function_impact.py','local_checks.py','coach.py','codex_account.py','changes.py','LICENSE']:shutil.copyfile(root/f,resources/f)
+            LSMultipleInstancesProhibited=True,CFBundleVersion='119',CFBundleShortVersionString='0.7.27'),out)
+    for f in ['desk.py','atlas.py','analysis_jobs.py','analysis_scope.py','source_flow.py','function_impact.py','local_checks.py','coach.py','codex_account.py','explain_stream.py','project_probe.py','project_persistent.py','changes.py','LICENSE']:shutil.copyfile(root/f,resources/f)
     for license_name in ('Acorn-LICENSE','Babel-Parser-LICENSE'):
         shutil.copyfile(ui/'vendor'/license_name,resources/license_name)
     js='\n'.join(read(path) for path in [ui/'vendor/acorn.js',ui/'vendor/babel-parser.js',root/'src/diff-core.js',root/'src/analysis.js',ui/'study.js',ui/'journey.js',ui/'controlflow.js',ui/'javascript-flow.js',ui/'javascript-impact.js',ui/'branch-links.js',ui/'atlas.js',ui/'route.js',ui/'workflow.js',ui/'course.js',ui/'source-groups.js',ui/'mindmap.js',ui/'workbench.js'])

@@ -98,7 +98,7 @@ function renderLesson(){
   put('coach','<div class="kicker">'+phases[d.phase]+'　·　已请求 '+d.calls+' 次</div><h2>'+d.title+'</h2><small class="mono">'+demo[d.f].path+' · L'+d.line+'</small><p>'+esc(d.body)+'</p><details class="hint"><summary>再讲细一点</summary>'+esc(d.tip)+'</details>'+
     (q?'<div class="quiz"><div class="kicker">试着预测</div><h3>'+q[0]+'</h3><div class="choices">'+q[1].map((x,i)=>'<button data-answer="'+i+'">'+x+'</button>').join('')+'</div><div id="feedback" aria-live="polite"></div></div>':'')+
     '<button class="wide" id="card">复制续学卡</button>')
-  $('card').onclick=()=>copyBox('带到下一次对话','带我读代码。当前是 CodeTrail Learn 的 Kotlin 教学模拟，场景“'+cases[scenario][0]+'”，第 '+(step+1)+' 步。\n'+demo[d.f].path+' 第 '+d.line+' 行：'+demo[d.f].lines[d.line-1].trim()+'\n'+d.title+'。已模拟请求 '+d.calls+' 次。快照 '+JSON.stringify(d.vars)+'。\n请只用中文解释这一步，问我一个预测问题，等待我回答。','仅含教学示例。可直接粘贴到 Codex 或其他助手。')
+  $('card').onclick=()=>copyBox('带到下一次对话','带我读代码。当前是 Learn Code 的 Kotlin 教学模拟，场景“'+cases[scenario][0]+'”，第 '+(step+1)+' 步。\n'+demo[d.f].path+' 第 '+d.line+' 行：'+demo[d.f].lines[d.line-1].trim()+'\n'+d.title+'。已模拟请求 '+d.calls+' 次。快照 '+JSON.stringify(d.vars)+'。\n请只用中文解释这一步，问我一个预测问题，等待我回答。','仅含教学示例。可直接粘贴到 Codex 或其他助手。')
   put('bottom','<button id="restart">↺ 重来</button><span class="mono">'+(step+1)+' / '+walk.length+'</span><input id="progress" aria-label="阅读进度" type="range" min="0" max="'+(walk.length-1)+'" value="'+step+'"><button id="prev" '+(!step?'disabled':'')+'>上一步</button><button class="solid" id="next">'+(step===walk.length-1?'换个场景':'下一步 →')+'</button>')
   $('restart').onclick=()=>go(0)
   $('progress').onchange=e=>go(+e.target.value)

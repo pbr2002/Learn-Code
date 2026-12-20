@@ -21,17 +21,18 @@ try{
    'desk.account=lambda a:dict(ready=True,disconnected=False)',
    'desk.coach.models=lambda:[dict(id="fixture-astra",name="Test Astra",efforts=["medium","high"]),dict(id="fixture-sol",name="Test Sol",efforts=["low","medium"]),dict(id="gpt-6-luna",name="Test Luna",efforts=["max"])]',
    'desk.codex_account.read_status=lambda:dict(email=None,plan=None,limits={})',
+   'desk.probe_settings=lambda db,q:dict(enabled=True)',
    'def lesson(f,i,line):\n title={("main.py",3):"调用 load()",("main.py",4):"调用 process()"}.get((f["path"],i),"说明第 "+str(i)+" 行")\n return dict(path=f["path"],line=i,anchor=line.strip()[:60],title=title,why="要验证输入",explain="跟踪变量变化",transition="继续看条件",question="空输入会通过条件吗？",answer="不会",distractor="会",hint="看赋值和条件",reason="空输入不满足条件")',
    'def course(v):\n return dict(summary="练习阅读项目",goal="练习预测输入",chapters=[dict(title=f["path"],goal="读入并判断",steps=[lesson(f,i,line) for i,line in f["rows"][:5] if line.strip()]) for f in v["files"] if any(line.strip() for _,line in f["rows"][:5])])',
    'def design(v):\n modules=[dict(title="业务"+str(j),nodes=[dict(path=f["path"],line=i,anchor=t.strip()[:40],title="分析"+str(j),detail="已核对",call="")]) for j,f in enumerate(v["files"]) for i,t in [next((i,t) for i,t in f["rows"] if t.strip())]]\n for f in v["files"]:\n  for i,t in f["rows"]:\n   if "def save_and_advance(" in t:modules.append(dict(title="保存",nodes=[dict(path=f["path"],line=i,anchor=t.strip()[:40],title="保存函数节点",detail="查看已定位的方法",call="")]))\n return dict(summary="测试架构",modules=modules)',
-   'def invoke(p,v,*a,**kwargs):\n if kwargs.get("map_generation"):assert a[1:]==(q["model"],q["effort"])\n if "order" in a[0]["properties"]:return dict(summary="已核对",goal="学习",order=list(range(len(v["chapters"]))))\n if "architecture" in a[0]["properties"]:return dict(architecture=design(v),course=course(v))\n if "modules" in a[0]["properties"]:return design(v)\n if "edits" in a[0]["properties"] and v["question"].startswith("测试根目录外"):return dict(answer="rejected",edits=[dict(name="../escape.py",revised="pass",notes=[])])\n if "edits" in a[0]["properties"] and (v["question"].startswith("为两个模块") or "只修改 a.py" in v["question"]):return dict(answer="two",edits=[dict(name=f["name"],revised=f["text"]+"# edited\\n",notes=[]) for f in v["files"]])\n if "snippet" in v:return dict(answer="ok",follow_up="",example="6",steps=["算"],check="?")\n return course(v) if "chapters" in a[0].get("properties",{}) else dict(answer="ok",follow_up="如果数量是零，total 会返回什么？",example="6",steps=["算"],check="?",edits=[dict(name=v["files"][0]["name"],revised=v["files"][0]["text"]+"\\n// edited\\n",notes=[])])',
+   'def invoke(p,v,*a,**kwargs):\n if "optimized_prompt" in a[0]["properties"]:return dict(kind="proposal",message="满意吗？",optimized_prompt=v["user_workflow"][len(desk.coach.WORKFLOW_PREFIX):])\n if kwargs.get("map_generation"):assert a[1:]==(q["model"],q["effort"])\n if "order" in a[0]["properties"]:return dict(summary="已核对",goal="学习",order=list(range(len(v["chapters"]))))\n if "architecture" in a[0]["properties"]:return dict(architecture=design(v),course=course(v))\n if "modules" in a[0]["properties"]:return design(v)\n if "edits" in a[0]["properties"] and v["question"].startswith("测试根目录外"):return dict(answer="rejected",edits=[dict(name="../escape.py",revised="pass",notes=[])])\n if "edits" in a[0]["properties"] and (v["question"].startswith("为两个模块") or "只修改 a.py" in v["question"]):return dict(answer="two",edits=[dict(name=f["name"],revised=f["text"]+"# edited\\n",notes=[]) for f in v["files"]])\n if "snippet" in v:return dict(answer="ok",follow_up="",example="6",steps=["算"],check="?")\n return course(v) if "chapters" in a[0].get("properties",{}) else dict(answer="ok",follow_up="如果数量是零，total 会返回什么？",example="6",steps=["算"],check="?",edits=[dict(name=v["files"][0]["name"],revised=v["files"][0]["text"]+"\\n// edited\\n",notes=[])])',
    'desk.coach.invoke=invoke',
    'q=json.load(sys.stdin)\ntry: print(json.dumps({"data":desk.run(q)}))\nexcept Exception as e: print(json.dumps({"error":str(e)}))'].join('\n')
  let mapOutcome='',finishCancelledMap,failRead=false,chooser='',emptyCatalog=false
  let currentRoot=project
  await p.exposeFunction('sendMessage',q=>{
    if(q.action==='dirty'){dirtySignals.push(q.value);return '{}'}
-   if(!['codex_threads','set_codex_thread'].includes(q.action))calls.push(q)
+   if(!['codex_threads','set_codex_thread','set_codex_mode'].includes(q.action))calls.push(q)
    if(q.action==='cancel_map'){
      finishCancelledMap(JSON.stringify({data:{cancelled:true}}))
      return '{}'
@@ -65,7 +66,7 @@ try{
    window.webkit={messageHandlers:{desk:{postMessage:q=>window.sendMessage(q)}}}
    try{localStorage.setItem('learn-code-map-layout','dual')}catch{}
  })
- const idle=()=>p.waitForFunction(()=>!busy&&!activeCodexRun)
+ const idle=()=>p.waitForFunction(()=>!busy&&!activeCodexRun&&codexThread().turns.at(-1)?.status!=='preparing')
  const click=async sel=>{
    if(sel==='#mapPanel')sel=await p.isVisible('#collapse-files')?'#collapse-files':'#expand-files'
    if(sel==='#mapChat')sel=await p.isVisible('#collapse-codex')?'#collapse-codex':'#expand-codex'
@@ -73,6 +74,10 @@ try{
      await p.click('#mapProjectSummary')
    }
    await p.click(sel);await idle()
+ }
+ const sendApproved=async()=>{
+   await click('#send')
+   await click('[data-workflow-approve]')
  }
  const approveMap=async()=>{
    if(!await p.locator('#modal[open]').count()&&await p.locator('#mapSnapshot').count())await click('#regenerateMap')
@@ -306,12 +311,13 @@ try{
  await click('#sourceClose')
  await click('#mapTabCodex')
  await p.fill('#prompt','怎样计算价格')
- await click('#send')
+ await sendApproved()
  assert.equal(calls.some(q=>q.action==='ask'||q.action==='project_ask'),false)
  assert.match(await p.innerText('.candidate:has(input:checked)'),/OrderTotal.kt/)
- await click('#cancel')
- await click('#send')
- await click('#ok')
+ await click('[data-codex-withdraw]')
+ await p.fill('#prompt','怎样计算价格')
+ await sendApproved()
+ await click('[data-codex-confirm]')
  assert.deepEqual(Object.keys(calls.find(q=>q.action==='project_ask').selected),['src/pricing/OrderTotal.kt'])
  assert.equal(await p.inputValue('#prompt'),'')
  assert.equal(await placeholder(),'如果数量是零，total 会返回什么？')
@@ -374,7 +380,7 @@ try{
  assert.match(await p.innerText('#context'),/最新源码/)
  await p.fill('#prompt','再改一次')
  await snap('record')
- await click('#send')
+ await sendApproved()
  assert.ok(await p.isHidden('#modal'))
  await snap('scope')
  await click('[data-project-edit]')
@@ -384,7 +390,8 @@ try{
  assert.match(fs.readFileSync(file,'utf8'),/edited/)
  await p.reload();await idle();await openProject()
  await click('#history')
- assert.equal(await p.locator('#records .record').count(),3)
+ // New Codex changes stay in the original conversation; only the pre-existing/manual records are listed.
+ assert.equal(await p.locator('#records .record').count(),2)
  await click('#records .record')
  await click('#modify')
  assert.match(await p.innerText('#context'),/最新源码/)
@@ -489,8 +496,11 @@ try{
  await p.evaluate(()=>saveMapPosition?.())
  await p.evaluate(()=>bridge)
  await p.reload();await idle();await openProject()
+ if(!await p.isVisible('#explain'))await click('#mapTabCodex')
+ await click('#explain')
  assert.ok(await p.isHidden('#context'))
  assert.match(await placeholder(),/ask.py 第 2 行/)
+ if(await p.isVisible('#mapTabSource'))await click('#mapTabSource')
  await click('#atlasSearch')
  await p.fill('#atlasQuery','条件判断')
  await click('[data-result="0"]')
@@ -1065,14 +1075,14 @@ try{
  assert.match(await p.innerText('#context'),/a.py · L1/)
  await p.fill('#prompt','讲解这三个字符')
  const askStart=calls.length
- await click('#send')
- assert.match(await p.innerText('#caption'),/确认讲解选区/)
+ await sendApproved()
+ assert.match(await p.innerText('#chatTurns .codexInlineConfirm'),/确认讲解选区/)
  assert.equal(calls.slice(askStart).filter(q=>q.action==='ask').length,0)
- await click('#ok')
+ await click('[data-codex-confirm]')
  assert.equal(calls.slice(askStart).find(q=>q.action==='ask').snippet,'def')
  await click('#modify')
  await p.fill('#prompt','为两个模块各增加一行说明')
- await click('#send')
+ await sendApproved()
  assert.equal(await p.locator('#modal[open]').count(),0,'project modify required preselecting files')
  assert.equal(calls.slice(askStart).find(q=>q.action==='project_propose_auto').action,'project_propose_auto')
  assert.equal(calls.slice(askStart).find(q=>q.action==='project_propose_auto').context.name,'a.py')
@@ -1087,11 +1097,11 @@ try{
  if(await p.isVisible('#clearMapSelection'))await click('#clearMapSelection')
  assert.ok(await p.isHidden('#context'))
  await p.fill('#prompt','只修改 a.py，加入说明。不要改 b.py')
- await click('#send')
+ await sendApproved()
  assert.equal(await p.locator('#chatTurns .codexTurn:last-child [data-project-edit]').count(),1)
  assert.match(await p.innerText('#chatTurns .codexTurn:last-child [data-project-edit]'),/a.py/)
  await p.fill('#prompt','测试根目录外修改')
- await click('#send')
+ await sendApproved()
  assert.ok(await p.isHidden('#mapDiff'))
  assert.match(await p.innerText('#chatTurns .codexTurn:last-child'),/未提供或重复的文件/)
  assert.ok(!fs.existsSync(dir+'/escape.py'))

@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 import time
 from urllib.parse import urlparse
+from pathlib import Path
 import coach
 
 
@@ -15,7 +16,11 @@ class RPCError(Exception):
     pass
 
 
-def _read(proc, request_id, state, deadline, notification=None):
+class RPCTimeout(RPCError):
+    pass
+
+
+def _read(proc, request_id, state, deadline, notification=None, observe=None):
     while time.monotonic() < deadline:
         if b'\n' not in state:
             remain=max(0,deadline-time.monotonic())
@@ -41,12 +46,15 @@ def _read(proc, request_id, state, deadline, notification=None):
             if result.get('method')=='account/login/completed' and isinstance(payload,dict) and payload.get('loginId')==notification:
                 return payload
             continue
-        if result.get('id')!=request_id:
+        if (request_id is None or result.get('id')!=request_id or 'method' in result):
+            if observe:
+                ready=observe(result)
+                if ready is not None:return ready
             continue
         if 'error' in result or not isinstance(result.get('result'),dict):
             raise RPCError()
         return result['result']
-    raise RPCError()
+    raise RPCTimeout()
 
 
 def windows(result):
@@ -67,30 +75,69 @@ def windows(result):
 
 
 @contextmanager
-def session():
+def session(isolated_home=None, stream=False, dynamic=False, *, persistent_flags=None, persistent_cwd=None):
+    if persistent_flags is not None and (isolated_home is None or not dynamic or persistent_cwd is None):
+        raise RPCError()
     cli,env=coach.environment()
+    if isolated_home is not None:
+        # A distinct official sign-in; never consult, copy or link the ordinary credentials.
+        env={k:v for k,v in env.items() if k in ('LANG','LC_ALL','LC_CTYPE','TMPDIR')}
+        env.update(HOME=str(isolated_home),CODEX_HOME=str(isolated_home),PATH='/usr/bin:/bin:/usr/sbin:/sbin')
+
     with tempfile.TemporaryDirectory(prefix='study-account-') as scratch:
-        with subprocess.Popen([cli,'app-server','--listen','stdio://'],cwd=scratch,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL) as proc:
+        command=[cli,'app-server','--listen','stdio://']
+        if isolated_home is not None:
+            command+=['--log-dir',scratch]
+            for feature in ('hooks','shell_tool','unified_exec','shell_snapshot','apps','plugins','remote_plugin',
+                            'external_agent_memory_import','memories','browser_use','computer_use','in_app_browser',
+                            'image_generation','multi_agent','multi_agent_v2','goals','skill_mcp_dependency_install'):
+                command+=['--disable',feature]
+            command+=['-c','web_search="disabled"','-c','notify=[]','-c','model_provider="openai"',
+                      '-c','approval_policy="never"','-c','cli_auth_credentials_store="file"']
+            settings=['mcp_servers={}','sandbox_mode="read-only"'] if persistent_flags is None else persistent_flags
+            for setting in settings:command+=['-c',setting]
+        with subprocess.Popen(command,cwd=persistent_cwd or scratch,env=env,stdin=subprocess.PIPE,stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL,start_new_session=isolated_home is not None) as proc:
             state=bytearray()
             def send(message):
                 proc.stdin.write(json.dumps(message).encode()+b'\n');proc.stdin.flush()
-            def rpc(id,method,params=None,timeout=5):
+            def rpc(id,method,params=None,timeout=5,observe=None):
                 request=dict(id=id,method=method)
                 if params is not None:request['params']=params
                 send(request)
-                return _read(proc,id,state,time.monotonic()+timeout)
+                return _read(proc,id,state,time.monotonic()+timeout,observe=observe)
             def login_completed(login_id):
                 return _read(proc,None,state,time.monotonic()+120,notification=login_id)
             try:
-                rpc(1,'initialize',{'clientInfo':{'name':'study-code','version':'0.1.11'}})
+                hello={'clientInfo':{'name':'study-code','version':'0.1.11'}}
+                if dynamic:
+                    if isolated_home is None:raise RPCError()
+                    hello['capabilities']={'experimentalApi':True,'requestAttestation':False,'explicitGatewayOauth':True}
+                rpc(1,'initialize',hello)
                 send(dict(method='initialized',params={}))
-                yield rpc,login_completed
+                if dynamic:
+                    yield rpc,lambda observe,timeout: _read(proc,None,state,time.monotonic()+timeout,observe=observe),send
+                elif stream:
+                    yield rpc,lambda observe,timeout: _read(proc,None,state,time.monotonic()+timeout,observe=observe)
+                else:yield rpc,login_completed
             finally:
-                if proc.poll() is None:
+                if isolated_home is not None:
+                    coach._stop_group(proc);proc.wait()
+                elif proc.poll() is None:
                     proc.terminate()
                     try:proc.wait(timeout=2)
                     except subprocess.TimeoutExpired:
                         proc.kill();proc.wait()
+
+
+def chatgpt_email(rpc=None):
+    """A same-account check without opening, reading or moving credential files."""
+    if rpc is None:
+        with session() as (read,_):
+            return chatgpt_email(read)
+    account=rpc(2,'account/read',{'refreshToken':False}).get('account')
+    email=account.get('email') if isinstance(account,dict) and account.get('type')=='chatgpt' else None
+    return email.strip().casefold() if isinstance(email,str) and email.strip() else None
 
 
 def read_status():
@@ -119,9 +166,9 @@ def allowed_login_url(url):
         return False
 
 
-def switch_account():
+def switch_account(isolated_home=None):
     try:
-        with session() as (rpc,completed):
+        with (session(isolated_home) if isolated_home is not None else session()) as (rpc,completed):
             login=rpc(2,'account/login/start',{'type':'chatgpt'})
             url,key=login.get('authUrl'),login.get('loginId')
             if not allowed_login_url(url) or not isinstance(key,str) or not key:

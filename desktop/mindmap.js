@@ -115,7 +115,7 @@ function drawGraph(data,projectData,coverageActions){
   // Keep one live source view, one Codex conversation and one learning footer.
   // Switching tabs or layouts only moves the existing assistant element.
   const desk=$('desk'),assistant=$('assistant'),account=$('account'),fileSidebar=desk.querySelector(':scope > aside')
-  const accountHome=account.parentNode,accountSlot=$('mapStudyAccount')
+  const accountHome=account.parentNode,accountSlot=$('mapStudyAccount'),conversationMenu=$('codexConversationMenu')
   const pair=$('mapPair'),pane=$('mapSource'),grip=$('mapGrip'),body=$('mapLines'),study=$('mapStudy')
   const sourceTab=$('mapTabSource'),codexTab=$('mapTabCodex')
   const sourcePanel=$('mapStudySource'),codexPanel=$('mapStudyCodex')
@@ -358,7 +358,7 @@ function drawGraph(data,projectData,coverageActions){
   box.querySelector('.mapTools').append(buttons.graph.collapse)
   box.before(rails.graph);study.before(rails.source)
   desk.append(rails.codex)
-  let three=false,studyTab='source',narrowFiles=false
+  let three=false,studyTab=coverageActions.opening&&codexThread().turns.length&&!mapPaneState.has('codex')?'codex':'source',narrowFiles=false
   let layoutVisibility=null
   let readerScroll=null,chatScroll=null,preservedGraph=null
   const canFitFiles=()=>desk.clientWidth>=1350
@@ -428,6 +428,7 @@ function drawGraph(data,projectData,coverageActions){
     if(assistantMoved)dest.insertBefore(assistant,wide?rails.codex:null)
     if(account.parentNode!==(wide?accountHome:accountSlot))(wide?accountHome:accountSlot).append(account)
     const chatHeader=wide?accountHome:accountSlot
+    if(conversationMenu.parentNode!==chatHeader){conversationMenu.open=false;chatHeader.prepend(conversationMenu)}
     if(buttons.codex.collapse.parentNode!==chatHeader)chatHeader.append(buttons.codex.collapse)
     sourcePanel.hidden=!source
     codexPanel.hidden=wide||!codex
@@ -1893,7 +1894,7 @@ function drawGraph(data,projectData,coverageActions){
     mapRenderTabs=mapPick=mapClearPick=mapCompare=mapAcceptFile=mapCurrentSource=null
     document.removeEventListener('selectionchange',readSelectionChanged)
     mapBookmark={project:owner,bucket:data.atlas.bucket,signature,state:lastState}
-    accountHome.append(account);desk.append(assistant)
+    conversationMenu.open=false;accountHome.prepend(conversationMenu);accountHome.append(account);desk.append(assistant)
     assistant.hidden=false;fileSidebar.hidden=false;fileSidebar.removeAttribute('id')
     for(const key of paneKeys){rails[key].remove();buttons[key].collapse.remove()}
     desk.classList.remove('mapPaneLayout','mapDual')

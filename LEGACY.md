@@ -1,8 +1,8 @@
-# CodeTrail Learn 旧版工具
+# Learn Code 旧版工具
 
 本页保留独立网页阅读器、IDEA 联动和 Git Diff 工具的说明。这些旧版入口与 Learn Code macOS 桌面应用分开，不是使用桌面版的必经步骤。新版请看 [Learn Code 首页](README.md)。
 
-## CodeTrail Learn 网页版
+## Learn Code 网页版
 
 **一行一行跟着读，跨文件也找得到回来的路。** 一个中文离线代码阅读器，给能读懂简单函数、却容易在项目里跟丢的人。
 
@@ -10,7 +10,7 @@ Open `index.html` in a modern browser. Explore local code, trace likely calls, a
 
 ### 网页版两分钟上手
 
-[下载项目 ZIP](https://github.com/pbr2002/CodeTrail-Learn/archive/refs/heads/main.zip)，解压后双击 **index.html**。如果浏览器显示源码，先把文件保存到电脑，再用浏览器打开。
+[下载项目 ZIP](https://github.com/pbr2002/Learn-Code/archive/refs/heads/main.zip)，解压后双击 **index.html**。如果浏览器显示源码，先把文件保存到电脑，再用浏览器打开。
 
 **第一次用？** 点「新手练习」，只看一行代码里标黄的词，选一个答案。答错可以再试，答对后点下一步。三题带你分清“列出候选模型”“约定模拟回应”和“发出请求”。点「示例精读」可以随时跳过练习。
 

@@ -150,6 +150,14 @@ let js="""
       !el('mapPanel')&&!el('mapChat'),'controls are not local to all four headers')
     el('collapse-files').click()
     check(sidebar.offsetWidth===0,'file sidebar did not close after explicit toggle')
+    const cards=[el('mapCoach'),el('mapCoach').querySelector('.teachNote'),el('stepQuiz'),el('mapStepTip')]
+    check(cards.every(n=>n&&n.getClientRects().length),'learning cards not visible in Explain')
+    check(el('mapCoach').textContent.includes('从一个任务开始')&&el('mapCoach').textContent.includes('为什么读这里')&&el('stepQuiz').textContent.includes('试一试'),'wrong learning-route fixture')
+    el('modify').click()
+    check(mode==='propose'&&cards.every(n=>n.getClientRects().length===0),'learning cards leaked into Edit')
+    check(el('mapStudy').contains(el('routeNext'))&&!el('routeNext').hidden,'Edit unexpectedly removed source navigation')
+    el('explain').click()
+    check(mode==='ask'&&cards.every(n=>n.getClientRects().length),'returning to Explain did not restore learning cards')
     el('prompt').value='本地原生布局验证'
     el('collapse-codex').click()
     check(!el('rail-codex').hidden&&el('assistant').hidden&&!el('graph').hidden&&!el('mapStudySource').hidden,'Codex control affected another pane')

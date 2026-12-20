@@ -177,7 +177,7 @@ def main():
     args = parser.parse_args()
     action, project = args.action, args.project
     if action == 'menu':
-        print('CodeTrail Learn  ·  只读改动')
+        print('Learn Code  ·  只读改动')
         print('直接回车  查看当前未提交改动（包含新增文件）')
         print('1  开始任务前，保存起点（替换上次起点）')
         print('2  任务结束后，只看起点以来的变化')

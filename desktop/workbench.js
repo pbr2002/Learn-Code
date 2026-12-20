@@ -1,7 +1,12 @@
 const $=id=>document.getElementById(id)
 const esc=s=>String(s??'').replaceAll('&','&amp;').replaceAll('<','&lt;').replaceAll('>','&gt;').replaceAll('"','&quot;')
 const base=s=>s.split('/').at(-1)
-const paths={folder:'M3 6h7l2 2h9v12H3z M3 10h18',arrow:'M4 12h16m-6-6 6 6-6 6',refresh:'M20 10a8 8 0 1 0 0 5m0-11v6h-6',star:'M12 3q0 9-9 9 9 0 9 9 0-9 9-9-9 0-9-9 M19 2v5 M16 4.5h6',lock:'M5 10h14v11H5z M8 10V7a4 4 0 0 1 8 0v3 M12 14v3',close:'M6 6l12 12M6 18 18 6',book:'M12 20Q9 17 3 18V5q6-1 9 2 3-3 9-2v13q-6-1-9 2V7'}
+let projectProbeReady=false
+const persistentCodexConsent='retain-project-context-v1'
+function hasPersistentCodexContext(thread){
+  return thread.turns.some(t=>t.status==='done'&&t.sourceCoverage?.persistentCodex===true)
+}
+const paths={terminal:'M3 6h18v12H3zM7 10l2 2-2 2m5 0h5',chevron:'m7 10 5 5 5-5',file:'M6 3h9l4 4v14H6zM14 3v5h5',folder:'M3 6h7l2 2h9v12H3z M3 10h18',arrow:'M4 12h16m-6-6 6 6-6 6',refresh:'M20 10a8 8 0 1 0 0 5m0-11v6h-6',star:'M12 3q0 9-9 9 9 0 9 9 0-9 9-9-9 0-9-9 M19 2v5 M16 4.5h6',lock:'M5 10h14v11H5z M8 10V7a4 4 0 0 1 8 0v3 M12 14v3',close:'M6 6l12 12M6 18 18 6',book:'M12 20Q9 17 3 18V5q6-1 9 2 3-3 9-2v13q-6-1-9 2V7'}
 const icon=k=>'<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="'+paths[k]+'"/></svg>'
 document.querySelectorAll('[data-icon]').forEach(e=>e.innerHTML=icon(e.dataset.icon))
 let mapRead=null,onMapTabClosed=null,mapRenderTabs=null,mapPick=null,mapClearPick=null,mapCompare=null,mapAcceptFile=null,mapCurrentSource=null
@@ -19,7 +24,7 @@ function notice(s){
 let activeCodexRun=false
 let bridge=Promise.resolve()
 function api(action,args={}){
-  if(action==='cancel_login'||action==='cancel_map'||action==='dirty')return sendBridge(action,args)
+  if(action==='cancel_login'||action==='cancel_map'||action==='stop_chat'||action==='dirty')return sendBridge(action,args)
   const pending=bridge.then(()=>sendBridge(action,args))
   bridge=pending.catch(()=>{})
   return pending
@@ -33,12 +38,16 @@ async function sendBridge(action,args={}){
 async function task(fn,msg='正在读取…'){
   if(busy)return
   busy=true;$('status').textContent=msg
+  syncCodexButtons()
   const current=[...document.querySelectorAll('#code,#rightCode,.gridCode,#mapCode,.mapCompareInput')]
   for(const e of current)e.readOnly=true
   try{await fn()}catch(e){notice(e.message||String(e))}
   finally{
     busy=false;$('status').textContent=''
     for(const e of current)e.readOnly=e.classList.contains('mapCompareInput')&&e.dataset.editing!=='true'
+    // Views can render a disabled Codex button during local project opening.
+    // Always release the transient task gate after the native work settles.
+    syncCodexButtons()
   }
 }
 function hasDrafts(){return [...openFiles.values()].some(t=>t.draft!==t.saved.text)}
@@ -528,19 +537,39 @@ function wireCodexEditor(e,side,pane=null){
 }
 function syncCodexButtons(){
   $('modify').disabled=page==='preview'
-  $('send').disabled=activeCodexRun||(mode==='propose'&&(!project||!canModifyLesson()))||(page==='history'&&mode!=='propose')||page==='preview'||(['home','map'].includes(page)&&!project)
+  const current=codexThread().turns.at(-1)
+  const working=current?.status==='working',confirming=['preparing','confirming'].includes(current?.status)
+  $('send').disabled=busy||activeCodexRun||confirming||(mode==='propose'&&(!project||!canModifyLesson()))||(page==='history'&&mode!=='propose')||page==='preview'||(['home','map'].includes(page)&&!project)
+  const label=working?'等回复':confirming?'待确认':'发送'
+  $('send').innerHTML=label+(working||confirming?'':(' '+icon('arrow')))
+  $('send').setAttribute('aria-label',label)
+  $('send').title=working||confirming?label:'Enter 发送；Shift + Enter 换行'
   $('modify').title=page==='preview'?'先处理当前预览':'切换到改代码对话'
+  const plan=openWorkflow()||{}
+  const sourceCount=pickedSources(plan)
+  const awaitingProbe=Boolean(mode==='propose'&&plan.workflow?.source_plan&&!projectProbeReady)
+  $('chatTurns').querySelectorAll('[data-workflow-approve],[data-workflow-preview],[data-workflow-new],[data-codex-retry],[data-codex-retry-confirm],[data-codex-retry-cancel],[data-project-reconnect],[data-codex-continue]').forEach(b=>{
+    b.disabled=!!(busy||activeCodexRun||confirming||(b.hasAttribute('data-workflow-approve')||b.hasAttribute('data-workflow-preview'))&&(sourceCount?.length===0||awaitingProbe))
+  })
 }
 function setMode(m){
-  if(mode!==m){flushCodexDraft();resetHint()}
+  if(mode!==m){
+    flushCodexDraft();resetHint()
+    const workspace=project?.workspace
+    if(workspace){
+      codexSessions.get(workspace).activeMode=m
+      api('set_codex_mode',{workspace,mode:m}).catch(()=>notice('未能保存 Codex 对话模式。'))
+    }
+  }
   mode=m
+  if($('codexConversationMenu').open)renderConversationMenu()
+  $('composerNotice').textContent=m==='propose'?'先核对差异，再保存 · 使用 Codex 额度':'先确认提示词和源码 · 使用 Codex 额度'
   $('prompt').value=codexThread()?.draft||''
   syncCodexButtons()
   $('explain').classList.toggle('picked',m==='ask')
   $('modify').classList.toggle('picked',m==='propose')
   $('modify').setAttribute('aria-pressed',m==='propose');$('explain').setAttribute('aria-pressed',m==='ask')
   renderCodexThread()
-  $('send').innerHTML='发送 '+icon('arrow')
   updateContext()
 }
 // The suggestion is only a placeholder. Never put it in a request until accepted.
@@ -549,7 +578,19 @@ function resetHint(){
   hintScope='';followUp='';dismissed=false
 }
 function promptContext(){
-  if(mode!=='ask'||$('send').disabled)return ['','']
+  if(page==='preview'||(['map','home'].includes(page)&&!project))return ['','']
+  if(mode==='propose'){
+    if(!project||!canModifyLesson())return ['','']
+    const pick=page==='map'?mapPick?.():null
+    const target=pick?.name||recordFocus||mapFocus||activeCodeEditor()?.tab?.saved?.name||''
+    const name=target?base(target):''
+    const label=name.length<=56&&/^[\p{L}\p{N} ._-]+$/u.test(name)?name:''
+    const subject=pick?(label?label+' 中选中的代码':'选中的代码'):label
+    return [[project.workspace,target,pick?.lo,pick?.hi],subject?
+      '看看'+subject+'有没有值得修的地方，直接给出具体改法和原因，先不修改文件。':
+      '检查这个项目里最值得修的一个问题，直接给出具体改法和原因，先不修改文件。']
+  }
+  if(mode!=='ask'||page==='history')return ['','']
   if(page==='map'){
     const sel=mapPick?.()
     return sel?[[sel.name,sel.lo,sel.snippet],'能用一个例子讲讲选中的代码吗？']:[mapFocus,mapHint]
@@ -723,7 +764,7 @@ function choose(after,origin){
     if(!selected)return
     const {sources,projectMap,...result}=selected
     if(!result.files.length){notice('未找到支持的源码文件。请选一个包含源码的目录。');return}
-    runForProject=false;mapRead=null;sourceGroups.reset();project=result;mode='ask';await loadCodexThreads(result.workspace);file=null;rightName=null;rightTabs.clear();leftCopies.clear();gridPanes=[];openFiles.clear();expandedFolders.clear();drawTree();mapLanding()
+    runForProject=false;mapRead=null;sourceGroups.reset();project=result;await loadCodexThreads(result.workspace);mode=codexSessions.get(result.workspace)?.activeMode||'ask';file=null;rightName=null;rightTabs.clear();leftCopies.clear();gridPanes=[];openFiles.clear();expandedFolders.clear();drawTree();mapLanding()
     if(typeof after==='function'){
       if(origin)await load(origin.id)
       await after();return
@@ -807,11 +848,15 @@ function sections(data){
   }
   return records
 }
-function compare({block,path,note}){
+function compare({block,path,note},codex=false){
   function rows(sign,list){
     return list.map(r=>'<div class="'+(sign==='+'?'after':'before')+(note?.line===(sign==='+'?r.n:-r.n)?' aim':'')+'"><i>'+sign+' '+r.n+'</i><span>'+esc(r.text||' ')+'</span></div>').join('')
   }
-  return '<small class="path">'+esc(path)+'</small><div class="codebox">'+(block.before.length?'<small>修改前</small>'+rows('−',block.before):'')+(block.after.length?'<small>修改后</small>'+rows('+',block.after):'')+'</div>'
+  const before=block.before.length?'<small>修改前</small>'+rows('−',block.before):''
+  const after=block.after.length?'<small>修改后</small>'+rows('+',block.after):''
+  return '<small class="path">'+esc(path)+'</small>'+
+    (codex&&before&&after?'<div class="codexComparePair"><div class="codebox">'+before+'</div><div class="codebox">'+after+'</div></div>':
+      '<div class="codebox">'+before+after+'</div>')
 }
 function explanation(s){
   const [title,reason]=describeChange(s.block)
@@ -1326,22 +1371,36 @@ async function showProjectMap(settings=null,scanned=null,opening=false,forceRout
   }
 }
 const codexSessions=new Map()
-const newThread=()=>({draft:'',turns:[]})
-function codexThread(kind=mode,workspace=project?.workspace||''){
-  if(!codexSessions.has(workspace))codexSessions.set(workspace,{ask:newThread(),propose:newThread()})
+const chatHex=()=>Array.from(crypto.getRandomValues(new Uint8Array(16)),v=>v.toString(16).padStart(2,'0')).join('')
+const newThread=(id='base')=>({id,draft:'',turns:[]})
+const newThreadGroup=()=>({selected:'base',threads:[newThread()]})
+function codexGroup(kind=mode,workspace=project?.workspace||''){
+  if(!codexSessions.has(workspace))codexSessions.set(workspace,{ask:newThreadGroup(),propose:newThreadGroup()})
   return codexSessions.get(workspace)[kind]
+}
+function codexThread(kind=mode,workspace=project?.workspace||''){
+  const group=codexGroup(kind,workspace)
+  return group.threads.find(t=>t.id===group.selected)||group.threads[0]
 }
 async function loadCodexThreads(workspace){
   if(!workspace||codexSessions.has(workspace))return
   try{
     const saved=await api('codex_threads',{workspace})
-    const result={}
+    const result={activeMode:saved?.active_mode||(saved?.propose?.turns?.length&&!saved?.ask?.turns?.length?'propose':'ask')}
     for(const kind of ['ask','propose']){
-      const st=saved?.[kind]||newThread()
-      for(const t of st.turns){
-        if(t.status==='working'){t.status='error';t.message='上次请求已中断，未写入任何文件。'}
+      const extra=saved?.extra?.[kind]||{}
+      const threads=[{...newThread(),...saved?.[kind],id:'base'},...(extra.threads||[])]
+      for(const st of threads)for(const t of st.turns){
+        if(t.status==='working'&&t.persistentRun===true){
+          t.status='blocked';t.message='重新打开后还不能核对上一轮 Codex 的最终状态。没有自动补写或重复发送；请先核对原对话。'
+          appendCodexActivity(t,'run_unconfirmed')
+          delete t.retry
+        }else if(['working','preparing','confirming'].includes(t.status)){
+          if(t.status==='working'&&!t.localAdvice)appendCodexActivity(t,'run_interrupted')
+          t.status='error';t.message='上次请求未完成。'+(t.retry?'可在这里重试。':'请重新发送。')
+        }
       }
-      result[kind]=st
+      result[kind]={selected:extra.selected||'base',threads}
     }
     codexSessions.set(workspace,result)
   }catch(error){notice('无法读取本机 Codex 对话：'+error.message)}
@@ -1349,73 +1408,744 @@ async function loadCodexThreads(workspace){
 function saveCodexThread(kind,workspace,thread){
   if(!workspace)return
   const state={draft:thread.draft.slice(0,8000),turns:thread.turns.slice(-100).map(t=>{
-    const {live,review,...row}=t
-    return row
+    const {live,review,batch,batchPicks,consent,phase,startedAt,activityAt,publicPreview,activityOpen,archive,retryConfirm,...row}=t
+    return t.activity?{...row,activity:codexActivityCodes(t)}:row
   })}
   while(state.turns.length>1&&new TextEncoder().encode(JSON.stringify(state)).length>980000)state.turns.shift()
-  api('set_codex_thread',{workspace,mode:kind,state}).catch(error=>notice('未能保存本机 Codex 对话：'+error.message))
+  api('set_codex_thread',{workspace,mode:kind,conversation:thread.id,state}).catch(error=>notice('未能保存本机 Codex 对话：'+error.message))
 }
+function renderConversationMenu(){
+  const group=codexGroup(),box=$('codexConversationList')
+  box.innerHTML='<button type="button" data-codex-new>＋ 新对话</button><small>'+(mode==='ask'?'讲解':'改代码')+' · 当前项目</small>'+
+    group.threads.slice().reverse().map(t=>{
+      const title=(t.turns[0]?.question||t.draft||'新对话').replace(/\s+/g,' ').slice(0,45)
+      const label=(t.id===group.selected?'✓ ':'')+title+(t.turns.at(-1)?.status==='working'?' · 进行中':'')
+      return '<button type="button" data-conversation="'+t.id+'" title="'+esc(title)+'" '+(t.id===group.selected?'aria-current="true"':'')+'>'+esc(label)+'</button>'
+    }).join('')
+  box.querySelector('[data-codex-new]').onclick=()=>{
+    if(busy)return
+    const next=newThread(chatHex());group.threads.push(next)
+    saveCodexThread(mode,project?.workspace||'',next)
+    selectCodexConversation(next.id)
+  }
+  box.querySelectorAll('[data-conversation]').forEach(b=>b.onclick=()=>selectCodexConversation(b.dataset.conversation))
+}
+function selectCodexConversation(id){
+  if(busy)return
+  const group=codexGroup(),workspace=project?.workspace||''
+  if(!group.threads.some(t=>t.id===id))return
+  flushCodexDraft();resetHint()
+  group.selected=id
+  if(workspace)api('set_codex_conversation',{workspace,mode,conversation:id}).catch(()=>notice('未能保存当前 Codex 对话。'))
+  $('codexConversationMenu').open=false
+  setMode(mode)
+  $('prompt').focus()
+}
+$('codexConversationMenu').addEventListener('toggle',()=>{
+  if($('codexConversationMenu').open)renderConversationMenu()
+})
+document.addEventListener('pointerdown',e=>{
+  const menu=$('codexConversationMenu')
+  if(menu.open&&!menu.contains(e.target))menu.open=false
+})
 const draftTimers=new Map()
+const codexDraftKey=(kind,workspace,thread)=>workspace+':'+kind+':'+thread.id
 function flushCodexDraft(kind=mode,workspace=project?.workspace||''){
-  const key=workspace+kind
+  const thread=codexThread(kind,workspace),key=codexDraftKey(kind,workspace,thread)
   if(!draftTimers.has(key))return
   clearTimeout(draftTimers.get(key));draftTimers.delete(key)
-  saveCodexThread(kind,workspace,codexThread(kind,workspace))
+  saveCodexThread(kind,workspace,thread)
 }
 function saveCodexDraft(){
-  const kind=mode,workspace=project?.workspace||'',thread=codexThread(),key=workspace+kind
+  const kind=mode,workspace=project?.workspace||'',thread=codexThread(),key=codexDraftKey(kind,workspace,thread)
   thread.draft=$('prompt').value
   clearTimeout(draftTimers.get(key))
   draftTimers.set(key,setTimeout(()=>{draftTimers.delete(key);saveCodexThread(kind,workspace,thread)},350))
+}
+function localAdviceText(text){
+  return typeof text==='string'&&text.length<=30&&/^(?:(?:那|所以)[，、, ]*)?(?:现在|接下来)?(?:咋办|怎么办|怎么处理|下一步怎么做|接下来呢|下一步呢)(?:啊|呢|呀|了)?[。？?！! ]*$/.test(text.trim())
+}
+function advisoryTurn(turn){
+  return turn?.localAdvice===true||turn?.status==='clarify'&&localAdviceText(turn.question)
+}
+function lastProjectWorkTurn(thread){
+  return thread.turns.findLast(turn=>!advisoryTurn(turn))
+}
+function openWorkflow(thread=codexThread(),kind=mode){
+  for(let i=thread.turns.length-1;i>=0;i--){
+    const turn=thread.turns[i]
+    if(kind==='propose'&&advisoryTurn(turn))continue
+    if(turn.workflow)return turn.workflowClosed?null:turn
+  }
+  return null
+}
+function editSourceHints(){
+  const tab=activeCodeEditor()?.tab,pick=page==='map'?mapPick?.():null
+  return {focus:pick?.name||recordFocus||mapFocus||tab?.saved?.name||'',
+    exclude:[...openFiles.entries()].filter(([,row])=>row.draft!==row.saved.text).map(([name])=>name)}
+}
+function pickedSources(turn){
+  const files=turn.workflow?.source_plan?.files
+  if(!Array.isArray(files))return null
+  return turn.selectedSources??files.map(row=>row.name)
+}
+function sourcePlanMarkup(turn){
+  const plan=turn.workflow?.source_plan,items=plan?.files
+  if(!Array.isArray(items))return ''
+  if(plan.error)return '<p class="codexError" role="alert">'+esc(plan.error)+'</p>'
+  const names=pickedSources(turn),issues=plan.missing||[],closed=turn.workflowClosed
+  const focused=Array.isArray(plan.reconfirmed_edit_candidates)&&plan.reconfirmed_edit_candidates.length>0
+  const probe=!closed?'<div class="codexProbeOption">'+(projectProbeReady?
+    '<small>'+ (focused?'本次只会读勾选且标记「可提差异」的候选文件，并送给 Codex。':'确认执行后，Codex 会在本项目内按需搜索和读取源码，读取的内容会发送给 Codex。')+'不会运行命令或测试。</small>':
+    '<button class="line" type="button" data-enable-probe>连接 OpenAI 以查阅项目</button><small>只需连接一次。登录成功后回到这张卡确认执行，不会自动运行。</small>')+'</div>':''
+  const recovery=plan.requires_probe?'<p class="codexNoReplay">'+(plan.coverage_recovery?
+    '上一轮没有读完。确认后优先批量读取已定位的未读文件，不扩大修改范围。':
+    '不会重发上一轮没有改动的固定清单。确认后只按原计划按需查阅，不扩大修改范围。')+'</p>':''
+  const priority=new Set(plan.priority_sources||[])
+  const reconfirmed=new Set(plan.reconfirmed_edit_candidates||[])
+  return '<details class="codexSourcePlan" '+(!closed&&(!projectProbeReady||plan.requires_probe||issues.length||items.some(row=>row.named))?'open':'')+'>'+
+    '<summary>将核对的完整源码 <small data-source-count>'+names.length+' / '+items.length+' 个'+
+    (issues.length?' · '+issues.length+' 项未纳入':'')+'</small></summary>'+
+    recovery+(reconfirmed.size?'<p>已找回此前采纳的候选修复。本次只读取标记「可提差异」且仍勾选的文件，剩余文件留待另行核对。</p>':'')+
+    (focused?'':'<p>这些是优先查阅的线索，不是固定清单。当前项目内的关联源码可按需读取；取消勾选的文件不会发送。</p>')+
+    '<div class="codexSourceFiles">'+items.map((row,i)=>'<label><input type="checkbox" data-source-choice="'+i+'" aria-label="发送 '+esc(row.name)+'" '+
+      (names.includes(row.name)?'checked ':'')+(closed?'disabled':'')+'><code title="'+esc(row.name)+'">'+esc(row.name)+'</code>'+
+      '<small>'+(reconfirmed.has(row.name)?'可提差异 · ':priority.has(row.name)?'优先补读 · ':row.named?'指定 · ':'')+Math.max(1,Math.ceil(row.bytes/1000))+' KB</small></label>').join('')+
+    (items.length?'':'<p>没有找到符合范围且可安全发送的完整文件。</p>')+'</div>'+
+    (issues.length?'<ul class="codexSourceIssues">'+issues.map(row=>'<li>'+esc(row.ref)+'：'+esc(row.reason)+'</li>').join('')+'</ul>':'')+probe+'</details>'
+}
+function sourceCoverageMarkup(coverage,blocked){
+  if(!coverage||!Number.isInteger(coverage.completeFiles))return ''
+  const missed=coverage.missing||[],obstacles=Array.isArray(blocked)?blocked:[]
+  return '<details class="codexSourcePlan codexSourceCoverage" '+(missed.length||obstacles.length?'open':'')+'>'+
+    '<summary>源码覆盖 <small>'+coverage.completeFiles+' 个完整文件'+(missed.length?' · '+missed.length+' 项未纳入':'')+'</small></summary>'+
+    (Number.isInteger(coverage.toolCalls)?'<p>按需查阅 '+coverage.toolCalls+' 次；没有运行项目构建或测试。</p>':'')+
+    (coverage.truncated?'<p>只核对本轮覆盖范围，不代表全项目已检查。</p>':'')+
+    (missed.length?'<ul class="codexSourceIssues">'+missed.map(row=>'<li>'+esc(row.ref)+'：'+esc(row.reason)+'</li>').join('')+'</ul>':'')+
+    (obstacles.length?'<p>仍有待确认：</p><ul>'+obstacles.map(text=>'<li>'+esc(text)+'</li>').join('')+'</ul>':'')+'</details>'
+}
+function continueText(text){
+  return /^(?:(?:好的?|ok|okay|那(?:么)?|接下来|然后|就|请|麻烦你|你|帮我|现在|直接)[，,、 ]*){0,8}(?:继续(?:往下)?(?:做|弄|执行|改|处理)?(?:未完成(?:项|的部分)?|剩下的)?(?:吧|一下)?|接着(?:做|处理)(?:剩下的|未完成的)(?:吧)?|把(?:刚才|上次|上一轮)(?:没做完|还没做完|没完成|还没完成|未完成)的(?:部分|事项)?(?:继续(?:做|改|处理)?|接着(?:做|改|处理)?)(?:吧|一下)?|continue(?: please)?)[。！!. ]*$/i.test(text)
+}
+function oldContinueAfterTimeout(turn){
+  return turn?.status==='error'&&turn.retry?.type==='continue'&&continueText(turn.question||'')&&
+    String(turn.message||'').startsWith('当前对话没有可以安全接续的计划。')
+}
+function timedProjectRetry(turn){
+  return turn?.status==='error'&&turn.retry?.type==='execute'&&!!turn.approvedWorkflow&&
+    (turn.projectTimeout?.seconds===180||
+     !turn.projectTimeout&&String(turn.message||'').startsWith('已到 Learn Code 的 3 分钟等待上限：')||
+     turn.extendedWait===true&&turn.projectAuthRequired===true)
+}
+function guardedProjectRetry(thread){
+  let index=thread.turns.length-1
+  while(index>=0&&(advisoryTurn(thread.turns[index])||oldContinueAfterTimeout(thread.turns[index])))index--
+  const turn=thread.turns[index]
+  return timedProjectRetry(turn)&&thread.turns.slice(0,index).some(row=>row.workflow?.id===turn.approvedWorkflow)
+    ?turn:null
+}
+function canAddressRetry(thread,turn,kind=mode){
+  return turn===(kind==='propose'?lastProjectWorkTurn(thread):thread.turns.at(-1))||
+    kind==='propose'&&guardedProjectRetry(thread)===turn
+}
+function approvalText(text){
+  return /^(?:(?:很)?满意(?:[，, ]*(?:请|可以)?(?:直接|开始)?执行)?|(?:同意|确认|可以|请|开始|直接|按这个)(?:[，, ]*(?:直接|开始))?执行|approve|approved|looks good(?:[, ]+run it)?|run it)[。！!. ]*$/i.test(text)
 }
 function codexAnswerMarkup(a){
   return '<p>'+esc(a.answer)+'</p>'+(a.steps?.length?'<ol>'+a.steps.map(x=>'<li>'+esc(x)+'</li>').join('')+'</ol>':'')+
     (a.example?'<p>'+esc(a.example)+'</p>':'')+(a.check?'<div class="check">'+esc(a.check)+'</div>':'')
 }
-function renderCodexThread(scrollEnd=false){
+let mountedCodexThread=null
+function revealCodexLatest(thread,turn=null){
+  const chat=$('chat'),root=$('chatTurns')
+  const reveal=()=>{
+    if(thread!==mountedCodexThread||$('assistant').hidden)return
+    const item=turn&&codexReplyRoot(turn)
+    // For a long reply show its beginning next to the question, not only its final line.
+    if(item&&item.offsetHeight>chat.clientHeight*.75){
+      const top=item.getBoundingClientRect().top-chat.getBoundingClientRect().top+chat.scrollTop
+      chat.scrollTop=Math.max(0,top-12)
+    }else chat.scrollTop=chat.scrollHeight
+  }
+  reveal();requestAnimationFrame(reveal)
+}
+const codexActivityText={
+  source_scan:'开始在本机核对讲解范围',
+  source_consent:'等待确认要发送的源码',
+  source_confirmed:'已确认本次发送的源码范围',
+  preparing:'开始在本机筛选相关源码',
+  source_context:'已核对本次所需的源码材料',
+  text_context:'已准备需求与对话文字（未附源码）',
+  connecting:'正在核对 Codex 登录状态',
+  waiting:'已交给 Codex CLI，等待服务开始',
+  running:'Codex 已开始本轮请求',
+  read_started:'Codex 已开始一次文件读取',
+  read_finished:'Codex 已完成一次文件读取',
+  read_failed:'Codex 的一次文件读取未完成',
+  tool_started:'Codex 已开始一次工具操作',
+  tool_finished:'Codex 已结束一次工具操作',
+  tool_failed:'Codex 的一次工具操作未完成',
+  turn_finished:'Codex 已结束本轮，正在取回回复',
+  validating:'已取得回复，正在校验内容',
+  reused_result:'已读取上次生成的提示词（未重新请求）',
+  stream_fallback:'流式试点未连接，本次使用普通讲解',
+  project_list:'Codex 正在列出符合范围的源码文件',
+  project_search:'Codex 正在项目内搜索相关源码',
+  project_read:'Codex 正在读取请求的完整源码',
+  project_sources_delivered:'已交付完整源码，等待 Codex 返回结果',
+  auto_saving:'正在本机校验并保存整批普通源码',
+  shown:'校验完成，回复已显示',
+  diff_prepared:'已生成本机差异预览',
+  files_saved:'文件已保存',
+  save_unconfirmed:'未核实本次保存结果',
+  save_deferred:'未自动保存，差异可审阅',
+  save_undone:'已撤销本次自动保存',
+  run_timed_out:'已到等待上限',
+  run_stopped:'本轮已停止',
+  run_cancelled:'已取消发送',
+  run_unconfirmed:'上一轮的最终结果尚未确认',
+  run_interrupted:'上次请求未完成',
+  run_incomplete:'本轮未完成',
+  retry:'已在原消息发起重试'
+}
+const bridgeActivity=new Set(['preparing','source_context','text_context','connecting','waiting','running',
+  'read_started','read_finished','read_failed','tool_started','tool_finished','tool_failed',
+  'turn_finished','validating','reused_result','stream_fallback','project_list','project_search','project_read','project_sources_delivered'])
+const codexActivityCodes=turn=>Array.isArray(turn.activity)?
+  turn.activity.filter(code=>typeof code==='string'&&Object.hasOwn(codexActivityText,code)).slice(-36):[]
+function appendCodexActivity(turn,code){
+  if(!Object.hasOwn(codexActivityText,code))return false
+  const steps=codexActivityCodes(turn)
+  if(steps.at(-1)===code)return false
+  turn.activity=[...steps,code].slice(-36)
+  turn.activityAt=Date.now()
+  return true
+}
+function codexTimedOut(turn){
+  return !!turn.projectTimeout||/^已到 Learn Code 的 \d+(?:\.\d+)? (?:分钟|秒)等待上限：/.test(turn.message||'')
+}
+function codexTraceState(turn,stopping=false){
+  const codes=codexActivityCodes(turn),live=['working','preparing'].includes(turn.status)
+  const latest=codes.at(-1)
+  const awaiting=live&&!stopping&&(!latest||
+    ['running','waiting','read_started','read_finished','read_failed','tool_started','tool_finished','tool_failed',
+      'turn_finished','project_list','project_search','project_read','project_sources_delivered'].includes(turn.phase)&&
+    Date.now()-(turn.activityAt||turn.startedAt)>7500)
+  const label=stopping?'正在停止…':live?currentCodexStage(turn)+'…':
+    turn.status==='error'&&codexTimedOut(turn)?codexActivityText.run_timed_out:codexActivityText[latest]||''
+  return {codes,live,label,wait:awaiting?(latest?'暂未收到新的活动回报':'等候实际活动回报'):'',
+    current:live&&!stopping&&turn.phase===latest?latest:'',
+    elapsed:live?codexElapsed(turn):''}
+}
+function activityItems(codes){
+  return codes.map(code=>'<li data-activity="'+code+'">'+esc(codexActivityText[code])+'</li>').join('')
+}
+function activityMarkup(turn,stopping=false){
+  if(turn.localAdvice)return ''
+  const state=codexTraceState(turn,stopping)
+  if(!state.codes.length&&!state.live)return ''
+  const open=state.codes.length&&turn.activityOpen
+  return '<details class="codexActivitySummary codexTrace" '+(open?'open ':'')+(state.codes.length?'':'data-empty ')+'>'+
+    '<summary class="codexTraceHeader'+(state.live?' codexPending':'')+'" '+(state.codes.length?'':'tabindex="-1" aria-disabled="true"')+'>'+
+    '<span class="codexTraceGlyph" aria-hidden="true">'+icon('terminal')+'</span>'+
+    '<span class="codexTraceCaption"><span class="codexTraceLabel'+(state.live?' codexStage':'')+'"'+(state.live?' role="status"':'')+'>'+esc(state.label)+'</span>'+
+    '<small class="codexTraceMeta" '+(!state.wait&&!state.elapsed?'hidden':'')+'>'+
+    '<span class="codexTraceWait" '+(!state.wait?'hidden':'')+'>'+esc(state.wait)+'</span>'+
+    '<span class="codexElapsed" aria-hidden="true" '+(!state.elapsed?'hidden':'')+'>'+esc(state.elapsed)+'</span></small></span>'+
+    '<span class="codexTraceCaret" aria-hidden="true">'+icon('chevron')+'</span></summary>'+
+    '<ol class="codexActivity'+(state.live?' codexLiveActivity':'')+'" aria-label="本轮已记录的执行步骤" data-steps="'+state.codes.join(',')+'">'+
+    activityItems(state.codes)+'</ol></details>'
+}
+let codexRequestSerial=0
+const chatRequests=new Map()
+function currentCodexStage(turn){
+  if(turn.status==='preparing')return '正在核对要发送的源码'
+  if(turn.phase==='running')return 'Codex 已开始，等待下一条活动'
+  const stage=turn.phase||codexActivityCodes(turn).at(-1)
+  return Object.hasOwn(codexActivityText,stage)?codexActivityText[stage]:'请求已收到，等待启动'
+}
+function updateCodexTrace(box,turn,stopping=false){
+  const trace=box?.querySelector('.codexActivitySummary')
+  if(!trace)return
+  const {codes,live,label,wait,elapsed,current}=codexTraceState(turn,stopping)
+  const list=trace.querySelector('.codexActivity'),summary=trace.querySelector('summary')
+  const chat=$('chat'),atBottom=chat.scrollHeight-chat.scrollTop-chat.clientHeight<45
+  const set=(selector,value,hide=false)=>{
+    const element=trace.querySelector(selector)
+    if(element.textContent!==value)element.textContent=value
+    if(hide)element.hidden=!value
+  }
+  set('.codexTraceLabel',label)
+  set('.codexTraceWait',wait,true)
+  set('.codexElapsed',elapsed,true)
+  trace.querySelector('.codexTraceMeta').hidden=!wait&&!elapsed
+  const sequence=codes.join(',')
+  if(list.dataset.steps!==sequence){
+    list.dataset.steps=sequence
+    const previous=[...list.children]
+    if(previous.length>codes.length||previous.some((li,i)=>li.dataset.activity!==codes[i]))list.replaceChildren()
+    list.insertAdjacentHTML('beforeend',activityItems(codes.slice(list.childElementCount)))
+    if(atBottom)chat.scrollTop=chat.scrollHeight
+  }
+  const latest=list.lastElementChild
+  if(latest){
+    const mark=live&&current===latest.dataset.activity
+    for(const old of list.querySelectorAll('[aria-current="step"]'))if(old!==latest||!mark)old.removeAttribute('aria-current')
+    if(mark&&!latest.hasAttribute('aria-current'))latest.setAttribute('aria-current','step')
+  }
+  trace.toggleAttribute('data-empty',!codes.length)
+  if(codes.length){
+    summary.removeAttribute('tabindex');summary.removeAttribute('aria-disabled')
+  }else{
+    summary.setAttribute('tabindex','-1');summary.setAttribute('aria-disabled','true')
+  }
+}
+function codexElapsed(turn){
+  const secs=Math.max(0,Math.floor((Date.now()-turn.startedAt)/1000))
+  if(!Number.isFinite(secs)||secs<1)return ''
+  const elapsed=secs<60?'已等 '+secs+' 秒':'已等 '+Math.floor(secs/60)+' 分 '+secs%60+' 秒'
+  return elapsed+(turn.extendedWait?' · 最多 6 分钟':'')
+}
+function syncCodexComposer(thread=codexThread()){
+  const job=[...chatRequests.values()].find(item=>item.kind===mode&&item.thread===thread&&item.turn.status==='working'&&!item.turn.localAdvice)
+  const stop=$('stopSend'),send=$('send')
+  stop.hidden=!job;send.hidden=!!job
+  stop.disabled=!!(job?.stopping||job?.committing)
+  stop.toggleAttribute('data-codex-stop',!!job)
+  stop.onclick=job?()=>stopCodexTurn(job):null
+}
+function updateCodexStatus(job){
+  if((project?.workspace||'')!==job.workspace||mode!==job.kind||mountedCodexThread!==job.thread||job.turn.status!=='working')return
+  syncCodexComposer(job.thread)
+  updateCodexTrace(codexReplyRoot(job.turn),job.turn,job.stopping)
+}
+window.codexProgress=(id,phase)=>{
+  const job=chatRequests.get(id)
+  if(!job||job.stopping||!bridgeActivity.has(phase)||job.turn.status!=='working')return
+  job.turn.phase=phase
+  if(appendCodexActivity(job.turn,phase)){
+    clearTimeout(job.activityTimer)
+    job.activityTimer=setTimeout(()=>saveCodexThread(job.kind,job.workspace,job.thread),400)
+  }
+  updateCodexStatus(job)
+}
+window.codexPublicPreview=(id,text)=>{
+  const job=chatRequests.get(id)
+  if(!job||job.kind!=='ask'||!job.turn.approvedWorkflow||job.stopping||job.turn.status!=='working'||typeof text!=='string')return
+  const next=(job.turn.publicPreview||'')+text
+  if(next.length>1000)return
+  job.turn.publicPreview=next
+  if(mountedCodexThread===job.thread){
+    const box=codexReplyRoot(job.turn)?.querySelector('.codexPublicPreview')
+    if(box){
+      const chat=$('chat'),follow=chat.scrollHeight-chat.scrollTop-chat.clientHeight<50
+      box.hidden=false
+      box.querySelector('p').textContent=next
+      if(follow)chat.scrollTop=chat.scrollHeight
+    }
+  }
+}
+function renderCodexThread(changed=null,scroll=false,readingAnswer=false){
   const thread=codexThread(),chat=$('chat'),root=$('chatTurns')
-  const wasNearEnd=chat.scrollHeight-chat.scrollTop-chat.clientHeight<45
+  const nearEnd=chat.scrollHeight-chat.scrollTop-chat.clientHeight<50
+  syncCodexComposer(thread)
+  const switched=mountedCodexThread!==thread
+  if(switched){root.replaceChildren();mountedCodexThread=thread}
   $('chatIntro').hidden=mode==='propose'
-  root.innerHTML=thread.turns.length?thread.turns.map((t,i)=>{
+  if(!thread.turns.length){
+    root.innerHTML=mode==='propose'?'<div class="codexEmpty"><h3>改代码</h3><p>'+(project?'发送需求后，先确认优化提示词。执行后的建议和差异也会显示在这里，确认后才写入。':'请先打开项目，再让 Codex 检查或修改源码。')+'</p></div>':''
+    return
+  }
+  if(root.firstElementChild?.classList.contains('codexEmpty'))root.replaceChildren()
+  const pendingWorkflow=openWorkflow(thread)
+  const guardedRetry=mode==='propose'&&!pendingWorkflow?guardedProjectRetry(thread):null
+  for(const [i,t] of thread.turns.entries()){
+    let node=root.children[i]
+    if(!node){
+      node=document.createElement('article');node.className='codexTurn';node.dataset.turn=i
+      node.innerHTML='<p class="user">'+esc(t.question)+'</p><div class="codexReply" aria-live="polite"></div>'
+      root.append(node)
+    }else if(changed&&t!==changed&&!switched&&!node.querySelector('[data-codex-continue]'))continue
+    const reply=node.lastElementChild
     const files=t.files?.length?'<details class="codexFiles"><summary>参考文件 · '+t.files.length+'</summary><ul>'+t.files.map(n=>'<li><code>'+esc(n)+'</code></li>').join('')+'</ul></details>':''
-    const status=t.status==='working'?'<p class="codexPending" role="status">正在'+(mode==='propose'?'筛选相关源码并等待 Codex':'等待 Codex')+'…</p>':
-      t.status==='error'?'<p class="codexError" role="alert">'+esc(t.message)+'</p>':''
-    const items=t.edits?.length?'<div class="codexEditList"><small>先查看差异并确认，才会写入源码。</small>'+
-      t.edits.map((row,j)=>'<button class="record" type="button" data-project-edit="'+j+'" '+(row.applied||!t.live?'disabled':'')+
-        '><span>'+esc(row.name)+'</span><small>'+(row.applied?'已保存 · 可在学习记录查看':t.live?'查看差异':'应用需重新生成建议')+'</small></button>').join('')+'</div>':''
-    return '<article class="codexTurn" data-turn="'+i+'"><p class="user">'+esc(t.question)+'</p>'+
-      '<div class="codexReply">'+status+(t.reply?codexAnswerMarkup(t.reply):'')+
-      (mode==='propose'&&t.status==='done'&&!t.edits?.length?'<small>未修改任何文件。</small>':'')+items+files+
-      (t.message&&t.status==='done'?'<p role="status">'+esc(t.message)+'</p>':'')+'<div class="codexReview"></div></div></article>'
-  }).join(''):mode==='propose'?'<div class="codexEmpty"><h3>改代码</h3><p>'+(project?'让 Codex 检查项目或提出修改。建议和差异会显示在这里，确认后才写入。':'请先打开项目，再让 Codex 检查或修改源码。')+'</p></div>':''
-  root.querySelectorAll('[data-project-edit]').forEach(b=>b.onclick=()=>openCodexReview(thread.turns[+b.closest('[data-turn]').dataset.turn],+b.dataset.projectEdit))
-  const current=thread.turns.find(t=>t.review)
-  if(current)renderCodexReview(current)
-  if(scrollEnd||wasNearEnd&&thread.turns.length)chat.scrollTop=chat.scrollHeight
+    const pending=['working','preparing'].includes(t.status)
+    const redirected=!!guardedRetry&&oldContinueAfterTimeout(t)&&thread.turns.indexOf(t)>thread.turns.indexOf(guardedRetry)
+    const status=redirected?'<p class="codexNoReplay" role="status">这句「继续」没有发给 Codex。请在原来的超时回复下确认重试。</p>':pending?(t.localAdvice?'<p role="status">正在本机核对上一轮…</p>':''):
+      t.status==='error'?'<p class="codexError" role="alert">'+esc(t.message)+'</p>':
+      t.status==='stopped'?'<p role="status">已停止，未应用任何修改。</p>':
+      t.status==='blocked'?'<p class="codexNoReplay" role="status">'+esc(t.message)+'</p>':
+      t.status==='cancelled'?'<p role="status">已取消，未发送源码。</p>':''
+    const liveJob=t.status==='working'&&[...chatRequests.values()].find(job=>job.turn===t&&job.thread===thread)
+    const retryExtended=mode==='propose'&&timedProjectRetry(t)
+    const retryExhausted=t.status==='error'&&t.projectTimeout?.seconds===360
+    const canRetry=canAddressRetry(thread,t)&&!redirected&&t.retry&&
+      ['error','stopped','cancelled'].includes(t.status)&&!retryExhausted
+    const authNeeded=canRetry&&mode==='propose'&&(t.projectAuthRequired||
+      String(t.message||'').startsWith('没有连接按需查阅，或当前客户端不支持安全查阅。'))
+    const paused=busy||activeCodexRun?' disabled':''
+    const runActions=(authNeeded&&!projectProbeReady?'<div class="codexRunActions"><button type="button" data-project-reconnect>重新连接 OpenAI</button><small>连接后仍须手动执行原范围。</small></div>':
+      canRetry&&retryExtended&&t.retryConfirm?'<section class="codexRetryConfirm" aria-label="超时重试确认">'+
+        '<p>重新请求 Codex，沿用原范围，最多等待 6 分钟。仍须审阅差异并确认保存。</p>'+
+        '<div><button type="button" class="primary" data-codex-retry-confirm'+paused+'>确认重试</button>'+
+        '<button type="button" data-codex-retry-cancel'+paused+'>取消</button></div></section>':
+      canRetry?'<div class="codexRunActions"><button type="button" data-codex-retry'+paused+'>'+
+      (retryExtended?'重试（最多等 6 分钟）':authNeeded?'确认重试原范围':'重试')+'</button></div>':'')+
+      (retryExhausted?'<small>这次已用完延长等待。若要再试，请将原任务拆成更小的核对范围。</small>':'')+
+      (canRetry&&mode==='propose'&&t.retry?.type==='execute'?'<small class="codexRetention">确认重试会将授权源码发送给 Codex，并在这台 Mac 保存会话上下文。</small>':'')+
+      (canRetry&&t.lastPhase?'<small>上次进度：'+esc(t.lastPhase)+'</small>':'')
+    const restorable=t.live?[]:(t.edits||[]).flatMap((row,i)=>!row.applied&&!row.undone&&row.previewRestorable===true&&row.previewReceipt?[i]:[])
+    if(restorable.length&&!t.batchPicks)t.batchPicks=new Set(restorable)
+    const multi=t.live&&t.edits?.length>1||restorable.length>0
+    const items=t.edits?.length?'<section class="codexEditList" aria-label="本轮建议改动"><div class="codexEditHeading"><b>改动文件</b><small>'+t.edits.length+' 个</small></div>'+
+      t.edits.map((row,j)=>{
+        const title=base(row.name),folder=row.name.slice(0,row.name.length-title.length).replace(/\/$/,'')
+        const chip=row.undone?'已撤销':row.applied?'已保存':t.live?'查看差异':restorable.includes(j)?'可恢复':row.previewReceipt?'历史差异':'填回原需求'
+        const detail=row.undone?'已撤销 · 查看历史差异':row.applied?(row.receipt?'已保存 · 查看保存差异':'已保存 · 可在学习记录查看'):
+          t.live?'查看差异':row.previewReceipt?'查看未保存的历史差异':'应用需重新生成建议'
+        const canOpen=row.applied||row.undone?!!row.receipt:!!(t.live||row.previewReceipt||t.originalRequirement||t.question)
+        return '<div class="codexPickEdit">'+(multi&&!row.applied&&!row.undone&&(t.live||restorable.includes(j))?'<input type="checkbox" data-codex-pick-edit="'+j+
+          '" aria-label="选择 '+esc(row.name)+'" '+(t.batchPicks?.has(j)?'checked':'')+'>':'')+
+          '<button class="record" type="button" data-project-edit="'+j+'" title="'+esc(row.name+' · '+detail)+'" aria-label="'+esc(row.name+' · '+detail)+'" '+(!canOpen?'disabled':'')+
+          '>'+icon('file')+'<span class="codexFileLabel"><span>'+esc(title)+'</span>'+(folder?'<small>'+esc(folder)+'</small>':'')+
+          '</span><small class="codexEditChip">'+chip+'</small></button></div>'
+      }).join('')+
+      (multi&&t.edits.some(row=>!row.applied)?'<div class="codexReviewFooter"><small>'+(t.live?'确认前不会写入':'恢复不重新请求 Codex')+'</small><button type="button" data-codex-preview-selected '+(!t.batchPicks?.size?'disabled':'')+'>'+(t.live?'预览所选':'恢复所选差异')+
+        (t.batchPicks?.size?' '+t.batchPicks.size+' 个文件':'')+'</button></div>':'')+'</section>':''
+    const workflow=t.workflow
+    const workflowActions=t===pendingWorkflow
+    const coverage=t.sourceCoverage
+    const exhaustedProbe=coverage?.projectProbe&&!t.edits?.length
+    const mayVerifyUnread=exhaustedProbe&&!coverage.coverageRecovery&&
+      (coverage.limitReasons?.some(reason=>['calls','discovery','files','bytes'].includes(reason))||
+       coverage.toolCalls===20&&coverage.missing?.some(item=>String(item.reason||'').includes('上限')))
+    const mayContinue=mode==='propose'&&t.status==='done'&&t===lastProjectWorkTurn(thread)&&!pendingWorkflow&&
+      (mayVerifyUnread||!exhaustedProbe&&Array.isArray(t.pendingFiles)&&t.pendingFiles.length>0)
+    const workflowMarkup=!workflow?'':'<div class="codexPromptPlan">'+
+      (workflow.kind==='proposal'?'<b>优化后的提示词</b><pre>'+esc(workflow.optimized_prompt)+'</pre>':'<b>需要确认的细节</b>')+
+      (workflow.message?'<p>'+esc(workflow.message)+'</p>':'')+
+      (mode==='propose'&&workflow.kind==='proposal'?sourcePlanMarkup(t):'')+
+      (workflowActions&&mode==='propose'&&workflow.source_plan?
+        '<p class="codexRetention">执行或只生成差异时，会将授权源码发送给 Codex，并在这台 Mac 保存本次会话上下文。不与 Codex 桌面端同步。</p>'+
+        '<p>执行并自动保存：限本轮校验通过的普通源码。配置、敏感、删除或变化的文件会整批留待审阅。不会自动运行测试。</p>':'')+
+      (workflowActions?'<div class="row codexReviewFooter"><small>'+(workflow.kind==='proposal'?'需要调整？直接回复即可。':'直接回复来补充。')+'</small><button type="button" data-workflow-new>新需求</button>'+
+        (workflow.kind==='proposal'?'<button class="primary" type="button" data-workflow-approve>'+(mode==='propose'?(workflow.source_plan?'执行并自动保存':'核对原计划的项目范围'):'满意，执行')+'</button>':'')+(mode==='propose'&&workflow.kind==='proposal'&&workflow.source_plan?'<button type="button" data-workflow-preview>只生成差异</button>':'')+'</div>':'')+'</div>'
+    const speaker=(!pending||t.localAdvice)?'<div class="codexSpeaker">'+(t.localAdvice?'本机建议':'Codex')+'</div>':''
+    reply.innerHTML=activityMarkup(t,liveJob?.stopping)+speaker+status+(pending&&mode==='ask'?'<section class="codexPublicPreview" '+(!t.publicPreview?'hidden':'')+'><small>正在生成讲解</small><p>'+esc(t.publicPreview||'')+'</p></section>':'')+runActions+workflowMarkup+(t.reply?codexAnswerMarkup(t.reply):'')+
+      (mode==='propose'&&t.status==='done'&&!t.edits?.length?'<small>未修改任何文件。</small>':'')+items+
+      sourceCoverageMarkup(t.sourceCoverage,t.blockedItems)+files+
+      (mayContinue?'<button class="line" type="button" data-codex-continue>'+(mayVerifyUnread?'核对未读源码':'继续未完成项')+'</button><small>'+(mayVerifyUnread?'先在本机核对未读路径，不会立即请求 Codex。':'只在当前项目的原授权范围内查阅；不会直接写入。')+'</small>':'')+
+      (exhaustedProbe?'<p class="codexNoReplay">'+(mayVerifyUnread?'这一轮到达了查阅上限，部分源码还没读完，没有改动建议。':'这一轮没有改动建议。请先补充仍未确定的条件，不需要反复点继续。')+'</p>':'')+
+      (t.message&&t.status==='done'?'<p role="status">'+esc(t.message)+'</p>':'')+
+      (t.autoBatch&&!t.autoUndone&&!t.autoUndoBlocked?'<button class="line" type="button" data-codex-undo-batch>撤销本次自动保存</button>':'')+'<div class="codexReview"></div>'
+    const detail=reply.querySelector('.codexActivitySummary'),retry=reply.querySelector('[data-codex-retry]')
+    if(detail){
+      detail.ontoggle=()=>{if(detail.isConnected)t.activityOpen=detail.open}
+      detail.querySelector('summary').onclick=event=>{
+        if(detail.hasAttribute('data-empty'))event.preventDefault()
+        else t.activityOpen=!detail.open
+      }
+      updateCodexTrace(reply,t,liveJob?.stopping)
+    }
+    if(liveJob)updateCodexStatus(liveJob)
+    if(retry)retry.onclick=()=>{
+      if(!retryExtended)return retryCodexTurn(t)
+      if(busy||activeCodexRun||thread!==codexThread()||guardedProjectRetry(thread)!==t)return
+      t.retryConfirm=true
+      renderCodexThread(t)
+      codexReplyRoot(t)?.querySelector('[data-codex-retry-confirm]')?.focus()
+    }
+    const confirmRetry=reply.querySelector('[data-codex-retry-confirm]')
+    const cancelRetry=reply.querySelector('[data-codex-retry-cancel]')
+    if(confirmRetry)confirmRetry.onclick=()=>{
+      if(!t.retryConfirm||guardedProjectRetry(thread)!==t||thread!==codexThread()||busy||activeCodexRun)return
+      delete t.retryConfirm
+      retryCodexTurn(t,true)
+    }
+    if(cancelRetry)cancelRetry.onclick=()=>{
+      if(busy||activeCodexRun)return
+      delete t.retryConfirm
+      renderCodexThread(t)
+      codexReplyRoot(t)?.querySelector('[data-codex-retry]')?.focus()
+    }
+    const reconnect=reply.querySelector('[data-project-reconnect]')
+    if(reconnect)reconnect.onclick=()=>probeMenu(true)
+    const newRequest=reply.querySelector('[data-workflow-new]'),approvePlan=reply.querySelector('[data-workflow-approve]'),previewPlan=reply.querySelector('[data-workflow-preview]')
+    for(const button of [newRequest,approvePlan,previewPlan])if(button)button.disabled=!!(busy||activeCodexRun||['preparing','confirming'].includes(thread.turns.at(-1)?.status)||(button===approvePlan||button===previewPlan)&&(pickedSources(t)?.length===0||mode==='propose'&&t.workflow?.source_plan&&!projectProbeReady))
+    reply.querySelectorAll('[data-source-choice]').forEach(box=>box.onchange=()=>{
+      if(busy||t.workflowClosed){box.checked=!box.checked;return}
+      const candidates=workflow.source_plan.files,selected=new Set(pickedSources(t))
+      const name=candidates[+box.dataset.sourceChoice].name
+      if(box.checked)selected.add(name);else selected.delete(name)
+      t.selectedSources=candidates.map(entry=>entry.name).filter(name=>selected.has(name))
+      const count=reply.querySelector('[data-source-count]')
+      count.textContent=t.selectedSources.length+' / '+candidates.length+' 个'+(workflow.source_plan.missing.length?' · '+workflow.source_plan.missing.length+' 项未纳入':'')
+      syncCodexButtons()
+      saveCodexThread(mode,project?.workspace||'',thread)
+    })
+    const enableProbe=reply.querySelector('[data-enable-probe]')
+    if(enableProbe)enableProbe.onclick=()=>probeMenu()
+    const next=reply.querySelector('[data-codex-continue]')
+    if(next)next.onclick=()=>{
+      if(thread!==codexThread()||lastProjectWorkTurn(thread)!==t||openWorkflow(thread))return
+      send('继续未完成项')
+    }
+    if(newRequest)newRequest.onclick=()=>{
+      if(busy||activeCodexRun||openWorkflow(thread)!==t)return
+      t.workflowClosed=true
+      markCodexTurn({thread,turn:t,kind:mode,workspace:project?.workspace||''})
+      $('prompt').focus()
+    }
+    const executePlan=autoWrite=>{
+      const draft=$('prompt').value.trim()
+      if(draft&&!approvalText(draft)){
+        notice('输入框还有内容。发送它来完善提示词，或清空后直接执行。')
+        $('prompt').focus()
+        return
+      }
+      return approveCodexWorkflow(t,draft||'满意，执行',null,false,autoWrite)
+    }
+    if(approvePlan)approvePlan.onclick=()=>executePlan(true)
+    if(previewPlan)previewPlan.onclick=()=>executePlan(false)
+    const undoBatch=reply.querySelector('[data-codex-undo-batch]')
+    if(undoBatch)undoBatch.onclick=()=>undoAutoBatch(t,thread,project?.workspace)
+    reply.querySelectorAll('[data-project-edit]').forEach(b=>b.onclick=()=>{
+      const index=+b.dataset.projectEdit,row=t.edits[index]
+      if(row.applied||row.undone)return openCodexArchive(t,index)
+      if(t.live)return openCodexReview(t,index)
+      if(row.previewRestorable===true&&row.previewReceipt)return openCodexBatch(t,[index])
+      if(row.previewReceipt)return openCodexArchive(t,index)
+      return restoreRequirementDraft(t)
+    })
+    reply.querySelectorAll('[data-codex-pick-edit]').forEach(box=>box.onchange=()=>{
+      if(busy){box.checked=!box.checked;return}
+      t.batchPicks ||= new Set()
+      const index=+box.dataset.codexPickEdit
+      if(box.checked)t.batchPicks.add(index);else t.batchPicks.delete(index)
+      if(t.batch){t.batch=null;codexReviewRoot(t)?.replaceChildren()}
+      const button=reply.querySelector('[data-codex-preview-selected]')
+      if(button){button.disabled=!t.batchPicks.size;button.textContent=(t.live?'预览所选':'恢复所选差异')+(t.batchPicks.size?' '+t.batchPicks.size+' 个文件':'')}
+    })
+    const openBatch=reply.querySelector('[data-codex-preview-selected]')
+    if(openBatch)openBatch.onclick=()=>openCodexBatch(t)
+    if(t.review)renderCodexReview(t)
+    if(t.batch)renderCodexBatch(t)
+    if(t.archive)renderCodexArchive(t)
+    if(t.status==='confirming'&&t.consent)renderCodexConsent(t)
+  }
+  if(scroll||switched||nearEnd&&(readingAnswer||!changed))revealCodexLatest(thread,readingAnswer?changed:null)
 }
-function codexReviewRoot(turn){
-  return $('chatTurns').querySelector('[data-turn="'+codexThread().turns.indexOf(turn)+'"] .codexReview')
+function codexReplyRoot(turn){
+  const i=codexThread().turns.indexOf(turn)
+  return $('chatTurns').querySelector('[data-turn="'+i+'"] .codexReply')
 }
-function markCodexTurn(thread,kind,workspace,scroll=false){
-  if(project?.workspace===(workspace||undefined)&&mode===kind)renderCodexThread(scroll)
+function codexReviewRoot(turn){return codexReplyRoot(turn)?.querySelector('.codexReview')}
+function markCodexTurn(job,scroll=false,readingAnswer=false){
+  const {kind,workspace,thread,turn}=job
+  if((project?.workspace||'')===workspace&&mode===kind&&codexThread()===thread){
+    syncCodexButtons()
+    renderCodexThread(turn,scroll,readingAnswer)
+  }
   saveCodexThread(kind,workspace,thread)
 }
-async function runCodexTurn(kind,question,action,args,files=[]){
-  if(activeCodexRun)return
+function startCodexTurn(kind,question,status,localAdvice=false){
   const workspace=project?.workspace||'',thread=codexThread(kind,workspace),scope=hintScope
-  const turn={question,status:'working'}
-  const history=thread.turns.filter(v=>v.status==='done'&&v.reply?.answer).slice(-4).map(v=>({question:v.question,answer:v.reply.answer}))
-  if(thread.draft.trim()===question||$('prompt').value.trim()===question)thread.draft=''
-  $('prompt').value=thread.draft
+  const turn={question,status,startedAt:Date.now(),...(localAdvice?{localAdvice:true}:{})},job={kind,workspace,thread,scope,turn}
+  turn.attempt=chatHex()
+  const draftKey=codexDraftKey(kind,workspace,thread)
+  clearTimeout(draftTimers.get(draftKey));draftTimers.delete(draftKey)
+  thread.draft=''
+  $('prompt').value=''
   thread.turns.push(turn)
-  activeCodexRun=true
+  if(status==='working')activeCodexRun=true
   syncCodexButtons();refreshHint()
-  markCodexTurn(thread,kind,workspace,true)
+  if(status==='confirming')renderCodexThread(turn,true)
+  else markCodexTurn(job,true)
+  return job
+}
+async function prepareCodexFiles(job,selection,focus){
+  const {workspace,turn}=job,question=turn.question
+  const exclude=[...openFiles.entries()].filter(([,t])=>t.draft!==t.saved.text).map(([name])=>name)
+  const record=recordFocus,args={workspace,question,exclude,focus,...selection,conversation:job.thread.id,...workflowApproval(turn)}
+  appendCodexActivity(turn,'source_scan')
+  markCodexTurn(job)
+  try{
+    const data=await api('candidates',args)
+    if(data.workspace!==workspace)throw Error('项目已切换，未发送。')
+    const rows=data.files
+    if(record&&!rows.some(r=>r.name===record))throw Error('记录对应文件无法整份发送。请选中相关代码。')
+    if(!rows.length)throw Error('未找到可发送的候选源码。')
+    const requested=turn.approvedPrompt||question
+    const explicit=rows.find(r=>requested.toLowerCase().includes(base(r.name).toLowerCase()))
+    const first=rows.findIndex(r=>r.name===(record||explicit?.name||focus))
+    turn.status='confirming'
+    appendCodexActivity(turn,'source_consent')
+    turn.consent={kind:'files',args,rows,picks:new Set([Math.max(first,0)]),missed:focus&&first<0}
+  }catch(e){turn.status='error';turn.message=e.message}
+  markCodexTurn(job,true)
+}
+function renderCodexConsent(turn){
+  const root=codexReviewRoot(turn),consent=turn.consent,workspace=project?.workspace||''
+  if(!root)return
+  const job={kind:'ask',workspace,thread:codexThread(),scope:hintScope,turn}
+  const caption=consent.kind==='files'?'确认讲解范围':'确认讲解选区'
+  const content=consent.kind==='files'?
+    '<p>将发送已确认的提示词、近期讲解对话及勾选文件的完整源码。请核对是否含机密；未保存的文件不在清单中。</p>'+
+    (consent.missed?'<p>当前文件未入选，可能过大、含敏感内容或有草稿。</p>':'')+
+    '<div class="pickList">'+consent.rows.map((r,i)=>'<div class="candidate"><label><input type="checkbox" data-pick="'+i+'" '+(consent.picks.has(i)?'checked':'')+
+      '><span>'+esc(r.name)+'</span><small>'+r.text.length+' 字符</small></label><details><summary>查看原文</summary><pre class="sourcePeek">'+esc(r.text)+'</pre></details></div>').join('')+'</div>':
+    '<p>将发送 <code>'+esc(consent.pick.name)+'</code> 的选区、已确认的提示词及近期讲解对话。'+(consent.pick.draft?'这段代码含未保存的编辑。':'')+'</p>'+
+    '<details><summary>检查选中源码 · '+consent.pick.snippet.length+' 字符</summary><pre class="sourcePeek">'+esc(consent.pick.snippet)+'</pre></details>'
+  root.innerHTML='<div class="codexInlineConfirm"><b>'+caption+'</b>'+content+
+    '<div class="row codexReviewFooter"><button type="button" data-codex-withdraw>取消</button><button class="primary" type="button" data-codex-confirm>确认发送</button></div></div>'
+  const button=root.querySelector('[data-codex-confirm]')
+  const update=()=>{button.disabled=activeCodexRun||(consent.kind==='files'&&!consent.picks.size)}
+  update()
+  root.querySelectorAll('[data-pick]').forEach(input=>input.onchange=()=>{
+    const index=+input.dataset.pick
+    if(input.checked)consent.picks.add(index)
+    else consent.picks.delete(index)
+    update()
+  })
+  root.querySelector('[data-codex-withdraw]').onclick=()=>{
+    turn.status='cancelled';delete turn.consent;appendCodexActivity(turn,'run_cancelled');markCodexTurn(job)
+  }
+  button.onclick=async()=>{
+    if(busy||activeCodexRun||turn.status!=='confirming'||(project?.workspace||'')!==workspace)return
+    turn.status='working';turn.startedAt=Date.now();delete turn.consent;activeCodexRun=true
+    appendCodexActivity(turn,'source_confirmed')
+    markCodexTurn(job,true)
+    if(consent.kind==='files'){
+      const selected=Object.fromEntries([...consent.picks].map(i=>[consent.rows[i].name,consent.rows[i].sha]))
+      return runCodexTurn(job,'project_ask',{...consent.args,selected,source_consent:true},Object.keys(selected))
+    }
+    const pick=consent.pick
+    try{
+      const current=await api('read',{name:pick.name})
+      const tab=openFiles.get(pick.name)
+      if(project?.workspace!==pick.workspace||!tab||current.sha!==pick.sha||tab.draft!==pick.text)throw Error('项目、文件或选区已变化，请重新选择。')
+    }catch(e){
+      activeCodexRun=false;turn.status='error';turn.message=e.message
+      syncCodexButtons();refreshHint();markCodexTurn(job)
+      return
+    }
+    return runCodexTurn(job,'ask',{snippet:pick.snippet,id:0,...consent.selection,...workflowApproval(turn),source_consent:true},[pick.name])
+  }
+}
+function workflowApproval(turn){
+  return turn.approvedWorkflow?{approved_workflow:turn.approvedWorkflow,approve_workflow:true,
+    workflow_attempt:turn.attempt,retry_workflow:turn.retrying===true}:{}
+}
+async function stopCodexTurn(job){
+  if(!job||job.turn.status!=='working'||job.stopping||job.committing)return
+  job.stopping=true
+  job.turn.lastPhase=currentCodexStage(job.turn)
+  updateCodexStatus(job)
+  const button=document.querySelector('[data-codex-stop]')
+  if(button)button.disabled=true
+  if(!job.sent)return
+  try{
+    const result=await api('stop_chat',{chatRequest:job.id})
+    if(!result?.stopped&&chatRequests.get(job.id)===job){
+      job.stopping=false;updateCodexStatus(job);if(button)button.disabled=false
+    }
+  }catch(e){
+    job.stopping=false;updateCodexStatus(job);if(button)button.disabled=false
+    notice('无法停止 Codex：'+e.message)
+  }
+}
+function retryCodexTurn(turn,extendedWait=false){
+  const thread=codexThread(),kind=mode,workspace=project?.workspace||''
+  if(busy||activeCodexRun||!logged||!canAddressRetry(thread,turn,kind)||!turn.retry||
+    !['error','stopped','cancelled'].includes(turn.status)||page==='preview')return
+  if(turn.retry.type==='continue'){
+    turn.attempt=chatHex()
+    turn.status='working';turn.startedAt=Date.now();delete turn.phase;delete turn.message;delete turn.projectAuthRequired
+    appendCodexActivity(turn,'retry')
+    activeCodexRun=true
+    return continueCodexJob({kind,workspace,thread,scope:hintScope,turn},turn.retry.selection)
+  }
+  if(turn.retry.type==='execute'){
+    const proposal=thread.turns.find(t=>t.workflow?.id===turn.approvedWorkflow)
+    if(!proposal){notice('找不到原来的已确认提示词。');return}
+    return approveCodexWorkflow(proposal,turn.question,turn,extendedWait)
+  }
+  turn.status='working';turn.startedAt=Date.now();delete turn.phase;delete turn.message
+  appendCodexActivity(turn,'retry')
+  activeCodexRun=true
+  return runCodexTurn({kind,workspace,thread,scope:hintScope,turn},'chat_optimize',
+    {mode:kind,...turn.retry.selection,...(turn.retry.refine?{refine_workflow:turn.retry.refine}:{})})
+}
+async function runCodexTurn(job,action,args,files=[]){
+  const {kind,workspace,thread,scope,turn}=job,question=turn.question
+  const localAdvice=action==='project_advice'
+  if(kind==='propose'&&args.persistent_consent===persistentCodexConsent)turn.persistentRun=true
+  const history=localAdvice?[]:thread.turns.slice(0,thread.turns.indexOf(turn)).filter(v=>v.status==='done'&&v.reply?.answer).slice(-4).map(v=>({question:(action==='chat_optimize'?v.originalRequirement:v.approvedPrompt)||v.question,answer:action==='chat_optimize'?'':v.reply.answer}))
+  const chatRequest=String(++codexRequestSerial)
+  job.id=chatRequest;chatRequests.set(chatRequest,job)
+  markCodexTurn(job,true)
+  const clock=localAdvice?null:setInterval(()=>updateCodexStatus(job),1000)
   try{
     await bridge
+    if(job.stopping){turn.status='stopped';return}
     if((project?.workspace||'')!==workspace)throw Error('项目已切换，未发送。')
-    const result=await sendBridge(action,{...args,question,history,...(workspace?{workspace}:{})})
-    if(!result||typeof result.answer!=='string')throw Error('Codex 没有返回可用的结果。')
+    if(turn.approvedWorkflow){
+      const existing=turn.retrying?thread.turns.find(t=>t.workflow?.id===turn.approvedWorkflow):openWorkflow(thread,kind)
+      if(existing?.workflow.id!==turn.approvedWorkflow)throw Error('这份提示词已失效，请打开当前对话重新确认。')
+      existing.workflowClosed=true
+      saveCodexThread(kind,workspace,thread)
+      if(mode===kind&&(project?.workspace||'')===workspace&&codexThread()===thread)renderCodexThread(existing)
+    }
+    job.sent=true
+    const result=await sendBridge(action,{...args,question,...(localAdvice?{}:{history,chatRequest,chat_stream:true}),
+      workflow_attempt:turn.attempt,conversation:thread.id,...(workspace?{workspace}:{})})
+    if(localAdvice){
+      if(typeof result?.answer!=='string')throw Error('本机未能核对上一轮结果。')
+      turn.status='advisory';turn.reply={answer:result.answer.slice(0,1600)}
+      return
+    }
+    if(kind==='propose'&&typeof result?.project_pending==='string'){
+      turn.status='blocked';turn.message=result.project_pending.slice(0,600)
+      appendCodexActivity(turn,'run_unconfirmed')
+      delete turn.retry
+      return
+    }
+    if(result?.cancelled===true||job.stopping){turn.lastPhase ||= currentCodexStage(turn);turn.status='stopped';return}
+    if(kind==='propose'&&result?.project_connection_required===true){
+      projectProbeReady=false
+      turn.projectAuthRequired=true
+      turn.status='error'
+      turn.message='项目查阅未连接，或账号与当前 Codex 不一致。没有发送源码。'
+      turn.lastPhase='核对项目查阅账号'
+      return
+    }
+    if(kind==='propose'&&result?.project_timeout){
+      const limit=result.project_timeout
+      turn.projectTimeout={seconds:limit.seconds,files:limit.files,calls:limit.calls,stage:limit.stage}
+      turn.status='error'
+      turn.message=String(limit.message||'已到本机等待上限，没有写入任何文件。').slice(0,600)
+      turn.lastPhase=currentCodexStage({...turn,status:'working'})
+      return
+    }
+    if(result?.continuation_stop){
+      const stopped=result.continuation_stop
+      turn.status='blocked'
+      turn.message=String(stopped.message||'没有新的可续办事项，未重新请求。').slice(0,2000)
+      turn.blockedItems=stopped.blocked_items||[]
+      turn.sourceCoverage=stopped.source_coverage||null
+      delete turn.retry
+      return
+    }
+    if(action==='chat_optimize'||result?.workflow){
+      const draft=result?.workflow
+      if(!draft?.id||!['proposal','clarify'].includes(draft.kind))throw Error('Codex 没有返回可用的提示词。')
+      const previous=openWorkflow(thread,kind)
+      if(previous)previous.workflowClosed=true
+      turn.workflow=draft;turn.status=draft.kind
+      if(turn.phase!=='reused_result')appendCodexActivity(turn,'shown')
+      if(previous&&mode===kind&&(project?.workspace||'')===workspace&&codexThread()===thread)renderCodexThread(previous)
+      return
+    }
+    if(!result||typeof result.answer!=='string'||kind==='propose'&&!Array.isArray(result.edits))throw Error('Codex 没有返回可用的结果。')
     turn.status='done'
     turn.reply={answer:result.answer.slice(0,6000),
       steps:(result.steps||[]).slice(0,8).map(x=>x.slice(0,300)),example:result.example?.slice(0,2000),check:result.check?.slice(0,300),follow_up:result.follow_up?.slice(0,120)}
@@ -1423,13 +2153,65 @@ async function runCodexTurn(kind,question,action,args,files=[]){
     if(kind==='propose'){
       turn.live=result.edits
       turn.edits=result.edits.map(v=>({name:v.source.name,applied:false}))
+      turn.snapshots=result.snapshots||{}
+      turn.pendingFiles=result.pendingFiles||[]
+      turn.sourceCoverage=result.sourceCoverage||null
+      turn.blockedItems=result.blockedItems||[]
+      if(result.continuation){
+        const meta=result.continuation
+        turn.approvedWorkflow=meta.workflow;turn.approvedPrompt=meta.prompt;turn.originalRequirement=meta.original
+        turn.previouslyApplied=meta.applied
+        turn.batchPicks=new Set(turn.edits.map((_,i)=>i))
+      }
+      if(result.autoDeferred){turn.message=result.autoDeferred;appendCodexActivity(turn,'save_deferred')}
+      if(result.autoTicket){
+        if(!args.auto_write_policy||!turn.edits.every(row=>validCodexEdit(workspace,thread,row.name))||busy){
+          turn.message='项目、对话或未保存编辑已变化，未自动写入。差异仍可手动查看。'
+          appendCodexActivity(turn,'save_deferred')
+        }else{
+          job.committing=true
+          turn.status='working';turn.phase='auto_saving';appendCodexActivity(turn,'auto_saving')
+          markCodexTurn(job);syncCodexComposer(thread)
+          await task(async()=>{
+            try{
+              const data=await api('apply_auto_ticket',{workspace,conversation:thread.id,receipt_attempt:turn.attempt,batch:result.autoTicket})
+              if(data.saved.length===turn.edits.length){
+                turn.autoBatch=result.autoTicket;turn.live=null
+                for(const item of data.saved){
+                  const row=turn.edits.find(edit=>edit.name===item.file.name)
+                  row.applied=true;row.receipt=item.receipt
+                  openFiles.set(item.file.name,{saved:item.file,draft:item.file.text})
+                }
+                appendCodexActivity(turn,'files_saved')
+                turn.message='已自动保存 '+data.saved.length+' 个文件。差异留在本对话；未运行测试。'
+                for(const item of data.saved)await mapAcceptFile?.(item.file).catch(()=>{})
+              }else{turn.message=data.message||'未自动保存任何文件。请先查看差异。';appendCodexActivity(turn,'save_deferred')}
+            }catch(e){
+              turn.message='未核到自动保存结果，请先核对文件，不要重复执行：'+e.message
+              appendCodexActivity(turn,'save_unconfirmed')
+            }finally{
+              turn.status='done';delete turn.phase
+              await api('dirty',{value:hasDrafts()||!!pending}).catch(()=>{})
+            }
+          },'正在本机核对并保存…')
+        }
+      }
     }
   }catch(error){
-    turn.status='error';turn.message=(error.message||String(error)).slice(0,4000)
+    turn.lastPhase=currentCodexStage(turn);turn.status='error';turn.message=(error.message||String(error)).slice(0,4000)
   }finally{
+    clearInterval(clock);clearTimeout(job.activityTimer);chatRequests.delete(chatRequest);delete turn.publicPreview
+    if(!localAdvice){
+      if(turn.status==='done'&&!['files_saved','save_deferred','save_unconfirmed'].includes(codexActivityCodes(turn).at(-1)))
+        appendCodexActivity(turn,'shown')
+      if(turn.status==='stopped')appendCodexActivity(turn,'run_stopped')
+      else if(turn.status==='error')appendCodexActivity(turn,codexTimedOut(turn)?'run_timed_out':'run_incomplete')
+    }
     activeCodexRun=false;syncCodexButtons();refreshHint()
-    markCodexTurn(thread,kind,workspace,true)
-    if(kind==='ask'&&project?.workspace===(workspace||undefined)&&mode===kind&&scope===hintScope&&turn.reply){
+    if(codexThread().turns.at(-1)?.status==='confirming')renderCodexThread(codexThread().turns.at(-1))
+    markCodexTurn(job,false,true)
+    if(localAdvice&&(project?.workspace||'')===workspace&&mode===kind&&codexThread()===thread)renderCodexThread()
+    if(kind==='ask'&&(project?.workspace||'')===workspace&&mode===kind&&codexThread()===thread&&scope===hintScope&&turn.reply){
       const next=turn.reply.follow_up
       followUp=next&&next!==question&&next!==turn.reply.check?next:''
       dismissed=!followUp&&promptContext()[1]===question
@@ -1437,21 +2219,178 @@ async function runCodexTurn(kind,question,action,args,files=[]){
     }
   }
 }
+async function undoAutoBatch(turn,thread,workspace){
+  if(busy||activeCodexRun||!turn.autoBatch||turn.autoUndone||!workspace||!turn.edits.length)return
+  if(!turn.edits.every(row=>validCodexEdit(workspace,thread,row.name))){
+    notice('项目或未保存的编辑已变化；没有撤销。');return
+  }
+  await task(async()=>{
+    try{
+      const data=await api('undo_auto_batch',{workspace,conversation:thread.id,receipt_attempt:turn.attempt,batch:turn.autoBatch,approved:true})
+      if(data.undone.length!==turn.edits.length){turn.autoUndoBlocked=true;turn.message=data.message;return}
+      turn.autoUndone=true
+      appendCodexActivity(turn,'save_undone')
+      for(const item of data.undone){
+        const row=turn.edits.find(edit=>edit.name===item.file.name)
+        row.applied=false;row.undone=true
+        openFiles.set(item.file.name,{saved:item.file,draft:item.file.text})
+      }
+      turn.message='已撤销本次对 '+data.undone.length+' 个文件的自动保存；未运行测试。'
+      for(const item of data.undone)await mapAcceptFile?.(item.file).catch(()=>{})
+    }catch(e){turn.message='无法确认撤销结果：'+e.message}
+    finally{markCodexTurn({kind:'propose',workspace,thread,turn})}
+  },'正在核对撤销…')
+}
+function codexTestStatus(row){
+  return row.test?.status==='pass'?'关联预览测试通过':row.test?.status==='fail'?'关联预览测试未通过':
+    row.test?.status==='unknown'?'关联预览测试未完成':'未运行测试'
+}
+function editRequest(turn,index,workspace){
+  const entry=turn.live[index]
+  return {name:entry.source.name,sha:entry.source.sha,text:entry.revised,source:'Codex 项目建议',summary:turn.reply.answer,
+    lessons:entry.notes,request:turn.originalRequirement||turn.question,title:turn.originalRequirement||turn.question,workspace,
+    conversation:codexThread().id,receipt_attempt:turn.attempt,test_status:turn.edits[index].test?.status}
+}
+function validCodexEdit(workspace,thread,name){
+  return workspace===project?.workspace&&mode==='propose'&&thread===codexThread()&&
+    (!openFiles.has(name)||openFiles.get(name).draft===openFiles.get(name).saved.text)
+}
+function attachPreviewReceipt(row,result){
+  if(result.receipt){row.previewReceipt=result.receipt;row.previewRestorable=result.restorable===true}
+}
+function restoreRequirementDraft(turn){
+  if(busy||activeCodexRun)return
+  const text=[turn.approvedPrompt,turn.originalRequirement,turn.question].find(v=>v&&v.length<=1000&&!continueText(v)&&!approvalText(v))
+  if(!text){notice('原需求无法安全填回。请按这份差异写明要重新确认的要求。');return}
+  const input=$('prompt')
+  if(input.value.trim()){notice('先处理输入框中已有的草稿。');input.focus();return}
+  input.value=text;input.dispatchEvent(new Event('input'));input.focus()
+  notice('已填回原需求，尚未发送。')
+}
+async function openCodexBatch(turn,selected=null){
+  if(busy||!project)return
+  const workspace=project.workspace,thread=codexThread(),restored=!turn.live
+  const indices=[...(selected||turn.batchPicks||[])].sort((a,b)=>a-b)
+  const rows=indices.filter(i=>!turn.edits[i].applied).flatMap(index=>{
+    const item=turn.edits[index]
+    if(restored&&!(item.previewRestorable&&item.previewReceipt))return []
+    return [{index,q:restored?{name:item.name,receipt:item.previewReceipt}:editRequest(turn,index,workspace),items:null}]
+  })
+  if(!rows.length)return
+  for(const row of thread.turns){row.review=null;row.batch=null;row.archive=null}
+  const scope={workspace,conversation:thread.id,receipt_attempt:turn.attempt,receipts:rows.map(row=>row.q.receipt)}
+  const batch={thread,workspace,rows,restored,scope,loading:true,error:'',confirm:false}
+  turn.batch=batch
+  renderCodexThread()
+  await task(async()=>{
+    try{
+      const checked=rows.filter(row=>validCodexEdit(workspace,thread,row.q.name))
+      if(!restored&&checked.length!==rows.length)throw Error('项目或未保存的草稿发生变化，未写入。')
+      if(restored){
+        const localErrors=rows.filter(row=>!checked.includes(row)).map(row=>({name:row.q.name,message:'有未保存的编辑，先处理该文件。'}))
+        const result=checked.length?await api('preview_restored',{...scope,receipts:checked.map(row=>row.q.receipt)}):{previews:[],unavailable:[]}
+        for(const row of checked){
+          const data=result.previews.find(entry=>entry.id===row.q.receipt)
+          if(data)row.items=sections(data)
+        }
+        batch.unavailable=[...localErrors,...result.unavailable]
+        if(batch.unavailable.length)batch.error='有文件无法恢复。未保存任何文件。'
+      }else for(const row of rows){
+        const result=await api('preview',row.q)
+        row.items=sections(result)
+        attachPreviewReceipt(turn.edits[row.index],result)
+      }
+    }catch(e){batch.error=e.message||String(e)}
+    finally{
+      batch.loading=false
+      if(!batch.error&&rows.every(row=>row.items?.length)){appendCodexActivity(turn,'diff_prepared');markCodexTurn({kind:'propose',workspace,thread,turn})}
+      else saveCodexThread('propose',workspace,thread)
+      renderCodexBatch(turn,true)
+    }
+  },'')
+}
+function renderCodexBatch(turn,reveal=false){
+  const root=codexReviewRoot(turn),batch=turn.batch
+  if(!root||!batch)return
+  const {rows,thread,workspace}=batch
+  const ready=rows.every(row=>row.items?.length)
+  const failed=rows.some(({index})=>['fail','unknown'].includes(turn.edits[index].test?.status))
+  root.innerHTML='<section class="codexInlineDiff" aria-label="所选文件修改预览"><h3>所选文件修改预览</h3>'+
+    '<p>仅保存下面 '+rows.length+' 个文件。未勾选的文件不会写入。</p>'+
+    (batch.error?'<p class="codexError" role="alert">'+esc(batch.error)+'</p>':'')+
+    (batch.unavailable?.length?'<ul>'+batch.unavailable.map(item=>'<li>'+esc([item.name,item.message].filter(Boolean).join('：'))+'</li>').join('')+'</ul>':'')+
+    rows.map(row=>'<h4>'+esc(row.q.name)+'</h4><small>'+esc(codexTestStatus(turn.edits[row.index]))+'</small>'+
+      (row.items?.map(item=>'<div class="preview">'+compare(item,true)+'</div>').join('')||'')).join('')+
+    (rows.length>1?'<p><small>没有运行这些改动的组合测试。</small></p>':'')+
+    '<div class="row codexInlineActions codexReviewFooter"><button type="button" data-codex-batch-close '+(batch.loading?'disabled':'')+'>取消</button>'+
+    (batch.restored&&batch.error&&rows.some(row=>row.items?.length)&&batch.unavailable?.length?
+      '<button type="button" data-codex-restore-available>跳过失效文件，重新核对其余</button>':'')+
+    (batch.restored&&batch.error?'<button type="button" data-codex-restore-request>填回原需求</button>':'')+
+    '<button class="primary" type="button" data-codex-save-selected '+(!ready||batch.loading||batch.error?'disabled':'')+'>'+
+    (batch.confirm?'仍然保存所选':failed?'验证未通过或未完成 · 仍要保存':'确认保存所选')+'</button></div>'+
+    (batch.confirm?'<p role="alert">至少一个文件的关联测试未通过或未完成，请再次确认。</p>':'')+'</section>'
+  root.querySelector('[data-codex-batch-close]').onclick=()=>{if(!busy){turn.batch=null;root.replaceChildren()}}
+  const usable=root.querySelector('[data-codex-restore-available]')
+  if(usable)usable.onclick=()=>{
+    const excluded=new Set(batch.unavailable.map(item=>item.name))
+    const indices=rows.filter(row=>row.items?.length&&!excluded.has(row.q.name)).map(row=>row.index)
+    if(indices.length&&!busy){turn.batchPicks=new Set(indices);openCodexBatch(turn,indices)}
+  }
+  const copy=root.querySelector('[data-codex-restore-request]')
+  if(copy)copy.onclick=()=>restoreRequirementDraft(turn)
+  root.querySelector('[data-codex-save-selected]').onclick=()=>{
+    if(busy||!ready||batch.error)return
+    if(failed&&!batch.confirm){batch.confirm=true;renderCodexBatch(turn);return}
+    task(async()=>{
+      try{
+        for(const row of rows)if(!validCodexEdit(workspace,thread,row.q.name))throw Error('项目或未保存草稿已变化：'+row.q.name)
+        batch.loading=true;renderCodexBatch(turn)
+        const result=batch.restored?await api('apply_restored',{...batch.scope,approved:true}):
+          await api('apply_selected',{workspace,approved:true,rows:rows.map(row=>row.q)})
+        if(batch.restored&&!result.saved.length&&result.error){
+          batch.error=result.error;batch.unavailable=result.unavailable||[]
+          batch.loading=false;renderCodexBatch(turn,true);return
+        }
+        const saved=[]
+        for(const entry of result.saved){
+          const row=rows.find(r=>r.q.name===entry.file.name)
+          if(!row)continue
+          turn.edits[row.index].applied=true
+          turn.edits[row.index].receipt=entry.receipt
+          turn.batchPicks?.delete(row.index)
+          openFiles.set(entry.file.name,{saved:entry.file,draft:entry.file.text})
+          saved.push(entry.file)
+        }
+        const summary=saved.length?'已保存：'+saved.map(f=>f.name).join('、')+'。':'未保存任何文件。'
+        turn.message=summary+(result.error?' 在 '+result.failed+' 停止：'+result.error+'。其余未写入。':' 未选文件未写入。')+
+          (rows.length>1?' 未运行组合测试。':'')
+        turn.batch=null
+        if(saved.length)appendCodexActivity(turn,'files_saved')
+        markCodexTurn({thread,kind:'propose',workspace,turn})
+        for(const file of saved)await mapAcceptFile?.(file)
+        if(saved.length)await refresh().catch(()=>{})
+      }catch(e){batch.error=e.message||String(e);batch.loading=false;renderCodexBatch(turn)}
+    },'')
+  }
+  if(reveal)root.scrollIntoView({block:'nearest'})
+}
 async function openCodexReview(turn,index){
   if(busy||!turn.live||turn.edits[index].applied)return
   const thread=codexThread(),workspace=project?.workspace
-  for(const row of thread.turns)row.review=null
-  const entry=turn.live[index],name=entry.source.name
-  const valid=()=>workspace===project?.workspace&&mode==='propose'&&(!openFiles.has(name)||openFiles.get(name).draft===openFiles.get(name).saved.text)
-  const q={name,sha:entry.source.sha,text:entry.revised,source:'Codex 项目建议',summary:turn.reply.answer,
-    lessons:entry.notes,request:turn.question,title:turn.question,workspace}
-  const review={q,index,valid,items:null,error:'',test:null,confirm:false,failed:false,busy:false}
+  for(const row of thread.turns){row.review=null;row.batch=null;row.archive=null}
+  const q=editRequest(turn,index,workspace),name=q.name
+  const valid=()=>validCodexEdit(workspace,thread,name)
+  const review={q,index,valid,items:null,error:'',test:null,confirm:false,failed:['fail','unknown'].includes(turn.edits[index].test?.status),busy:false}
   turn.review=review;turn.message=''
   renderCodexThread()
   await task(async()=>{
     try{
       if(!valid())throw Error('这个文件有未保存的草稿，请先处理草稿。')
-      review.items=sections(await api('preview',q))
+      const result=await api('preview',q)
+      review.items=sections(result)
+      if(result.receipt)attachPreviewReceipt(turn.edits[index],result)
+      if(review.items.length)appendCodexActivity(turn,'diff_prepared')
+      markCodexTurn({kind:'propose',workspace,thread,turn})
       const data=await api('sources',{focus:name})
       const {names,callers,tests,needed}=impactSet(data.files,q,review.items)
       const sources=Object.fromEntries(data.files.filter(f=>needed.has(f.path)&&f.path.endsWith('.'+name.split('.').pop())).map(f=>[f.path,f.sha]))
@@ -1466,19 +2405,22 @@ function renderCodexReview(turn,reveal=false){
   const root=codexReviewRoot(turn),review=turn.review
   if(!root||!review)return
   const {q,items,impact}=review
-  root.innerHTML='<section class="codexInlineDiff" aria-label="修改预览"><h3>修改预览</h3><p><code>'+esc(q.name)+'</code> · 尚未写入</p>'+
+  root.innerHTML='<section class="codexInlineDiff" aria-label="修改预览"><div class="row codexDiffHeading"><h3>修改预览</h3>'+
+    (page==='map'?'<button type="button" data-codex-reveal-source>定位源码</button>':'')+'</div><p><code>'+esc(q.name)+'</code> · 尚未写入</p>'+
     (review.error?'<p class="codexError" role="alert">'+esc(review.error)+'</p>':'')+
-    (items?.map(item=>'<div class="preview">'+compare(item)+'</div>').join('')||(!items&&!review.error?'<small role="status">正在生成差异…</small>':''))+
+    (items?.map(item=>'<div class="preview">'+compare(item,true)+'</div>').join('')||(!items&&!review.error?'<small role="status">正在生成差异…</small>':''))+
     (impact?'<details class="codexFiles"><summary>修改影响 · 本地静态分析</summary><p>涉及函数：'+esc(impact.names.slice(0,10).join('、')||'未识别')+'</p><p>可能影响：'+esc(impact.callers.slice(0,10).join('、')||'未定位')+'</p><p>关联测试：'+esc(impact.tests.slice(0,10).join('、')||'未找到')+'</p></details>':'')+
     (review.test&&!review.approveTest?'<button type="button" data-codex-test>运行关联测试</button>':'')+
     (review.approveTest?'<div class="codexInlineConfirm"><p>只对可信代码运行。测试在临时副本中以当前用户权限执行，可能访问网络或其他文件。不会自动安装依赖。</p><button type="button" data-confirm-test>确认运行</button><button type="button" data-cancel-test>取消</button></div>':'')+
-    (review.testResult?'<p role="status">'+esc(review.testResult.summary)+'</p>'+(review.testResult.output?'<pre class="sourcePeek">'+esc(review.testResult.output)+'</pre>':''):'')+
-    '<div class="row codexInlineActions"><button type="button" data-codex-close>收起差异</button>'+
+    '<p role="status"><small>'+esc(review.testResult?.summary||codexTestStatus(turn.edits[review.index]))+'</small></p>'+
+    (review.testResult?.output?'<pre class="sourcePeek">'+esc(review.testResult.output)+'</pre>':'')+
+    '<div class="row codexInlineActions codexReviewFooter"><button type="button" data-codex-close>收起差异</button>'+
     (items?.length?'<button type="button" class="primary" data-codex-apply '+(review.busy?'disabled':'')+'>'+
       (review.confirm?'仍然保存':review.failed?'检查未通过 · 仍要保存':'确认保存')+'</button>':'')+'</div>'+
     (review.confirm?'<p role="alert">相关测试未通过。继续后会写入当前文件。</p>':'')+'</section>'
   const click=(sel,fn)=>{const b=root.querySelector(sel);if(b)b.onclick=fn}
   click('[data-codex-close]',()=>{if(!busy){turn.review=null;root.replaceChildren()}})
+  click('[data-codex-reveal-source]',()=>{if(!busy&&review.valid())navigate(()=>mapOpenSource(q.name))})
   click('[data-codex-test]',()=>{if(!busy){review.approveTest=true;renderCodexReview(turn)}})
   click('[data-cancel-test]',()=>{review.approveTest=false;renderCodexReview(turn)})
   click('[data-confirm-test]',()=>task(async()=>{
@@ -1488,8 +2430,14 @@ function renderCodexReview(turn,reveal=false){
       const result=await api('check_preview',{name:q.name,sha:q.sha,text:q.text,sources:review.test,approved:true,workspace:q.workspace})
       review.testResult={summary:(result.ok?'通过 · ':'未通过 · ')+result.summary,output:result.output}
       review.failed=!result.ok
-    }catch(e){review.testResult={summary:'没有完成验证：'+e.message};review.failed=true}
-    finally{review.busy=false;renderCodexReview(turn)}
+      turn.edits[review.index].test={status:result.ok?'pass':'fail'}
+    }catch(e){
+      review.testResult={summary:'没有完成验证：'+e.message};review.failed=true
+      turn.edits[review.index].test={status:'unknown'}
+    }finally{
+      review.busy=false;renderCodexReview(turn)
+      saveCodexThread('propose',q.workspace,codexThread())
+    }
   },''))
   click('[data-codex-apply]',()=>{
     if(busy)return
@@ -1499,10 +2447,12 @@ function renderCodexReview(turn,reveal=false){
       try{
         if(!review.valid())throw Error('项目或草稿已变化，请重新生成建议。')
         review.busy=true;renderCodexReview(turn)
-        const saved=await api('apply',q)
-        turn.edits[review.index].applied=true;turn.review=null;turn.message='已保存 '+q.name+'，可在学习记录查看差异。'
+        const saved=await api('apply',{...q,test_status:turn.edits[review.index].test?.status})
+        turn.edits[review.index].applied=true;turn.edits[review.index].receipt=saved.receipt
+        turn.batchPicks?.delete(review.index);turn.review=null;turn.message='已保存 '+q.name+'，差异留在本对话。 '+codexTestStatus(turn.edits[review.index])+'。'
         openFiles.set(saved.file.name,{saved:saved.file,draft:saved.file.text})
-        markCodexTurn(thread,'propose',workspace)
+        appendCodexActivity(turn,'files_saved')
+        markCodexTurn({thread,kind:'propose',workspace,turn})
         await mapAcceptFile?.(saved.file)
         await refresh().catch(()=>{})
       }catch(e){review.error=e.message;review.busy=false;renderCodexReview(turn)}
@@ -1510,39 +2460,159 @@ function renderCodexReview(turn,reveal=false){
   })
   if(reveal)root.scrollIntoView({block:'nearest'})
 }
-function send(){
-  if(busy||activeCodexRun||(mode==='propose'&&!project)||(page==='history'&&mode!=='propose')||page==='preview')return
-  const question=$('prompt').value.trim()
+async function openCodexArchive(turn,index){
+  const row=turn.edits[index]
+  const id=row.applied||row.undone?row.receipt:row.previewReceipt
+  if(busy||!id||!project)return
+  const thread=codexThread(),workspace=project.workspace
+  for(const entry of thread.turns){entry.review=null;entry.batch=null;entry.archive=null}
+  turn.archive={loading:true,error:'',data:null,row}
+  const current=turn.archive
+  renderCodexThread()
+  await task(async()=>{
+    try{
+      const data=await api('codex_edit_receipt',{workspace,conversation:thread.id,receipt_attempt:turn.attempt,receipt:id})
+      if(project?.workspace!==workspace||thread!==codexThread()||current!==turn.archive)return
+      current.data=data;current.items=sections(data)
+    }catch(e){current.error=e.message||String(e)}
+    finally{current.loading=false;renderCodexArchive(turn,true)}
+  },'')
+}
+function renderCodexArchive(turn,reveal=false){
+  const root=codexReviewRoot(turn),archive=turn.archive
+  if(!root||!archive)return
+  const {data,items,row,error,loading}=archive
+  const status=data?.kind==='saved'?codexTestStatus({test:{status:data.testStatus}}):codexTestStatus(row)
+  root.innerHTML='<section class="codexInlineDiff" aria-label="对话中的改动记录"><h3>'+(row.undone?'已撤销的差异':row.applied?'已保存的差异':'历史差异')+'</h3>'+
+    '<p><code>'+esc(row.name)+'</code> · '+(row.undone?'已恢复原文件；此处只保留历史差异':row.applied?'保存记录（只读）':'当时未写入，重新生成后才能应用')+'</p>'+
+    (error?'<p class="codexError" role="alert">'+esc(error)+'</p>':'')+
+    (loading?'<small>正在查看本地记录…</small>':'')+
+    (items?.map(item=>'<div class="preview">'+compare(item,true)+'</div>').join('')||'')+
+    (data?'<p><small>'+esc(status)+'</small></p>':'')+
+    '<div class="codexReviewFooter"><button type="button" data-codex-close-record>收起差异</button>'+
+    (row.applied||row.undone?'':'<button type="button" data-codex-restore-request>填回原需求</button>')+'</div></section>'
+  const copy=root.querySelector('[data-codex-restore-request]')
+  if(copy)copy.onclick=()=>restoreRequirementDraft(turn)
+  root.querySelector('[data-codex-close-record]').onclick=()=>{if(!busy){turn.archive=null;root.replaceChildren()}}
+  if(reveal)root.scrollIntoView({block:'nearest'})
+}
+function continueCodexJob(job,selection){
+  const exclude=[...openFiles.entries()].filter(([,row])=>row.draft!==row.saved.text).map(([name])=>name)
+  return runCodexTurn(job,'continue_project',{exclude,...selection,
+    ...(hasPersistentCodexContext(job.thread)?{persistent_consent:persistentCodexConsent}:{})})
+}
+function send(explicit){
+  if(busy||activeCodexRun||['preparing','confirming'].includes(codexThread().turns.at(-1)?.status)||(mode==='propose'&&!project)||(page==='history'&&mode!=='propose')||page==='preview')return
+  const draft=$('prompt').value.trim()
+  if(typeof explicit==='string'&&draft){
+    notice('输入框里还有草稿。先发送或清空草稿，再继续上一份计划。');$('prompt').focus();return
+  }
+  const question=typeof explicit==='string'?explicit:draft
   if(!question){$('prompt').focus();notice('先输入一句问题或修改需求。');return}
+  if(mode==='propose'&&project&&localAdviceText(question)){
+    const job=startCodexTurn(mode,question,'working',true)
+    return runCodexTurn(job,'project_advice',{})
+  }
   if(!logged){notice('请先打开 Codex 面板并连接账户。');return}
+  if(question.length>1000){notice('每次提问或修改需求最多 1000 个字符。');return}
+  const previous=openWorkflow()
+  const timeout=mode==='propose'&&!previous&&continueText(question)?guardedProjectRetry(codexThread()):null
+  if(timeout){
+    $('prompt').value='';saveCodexDraft();refreshHint()
+    const reply=codexReplyRoot(timeout)
+    reply?.scrollIntoView({block:'nearest'})
+    reply?.querySelector('[data-codex-retry],[data-codex-retry-confirm],[data-project-reconnect]')?.focus()
+    notice('上次是执行超时，不用重新说明计划。请在原回复下确认重试；没有自动重新发送。')
+    return
+  }
+  if(previous?.workflow?.source_plan?.requires_probe&&continueText(question)){
+    $('prompt').value='';saveCodexDraft();refreshHint()
+    codexReplyRoot(previous)?.scrollIntoView({block:'nearest'})
+    notice('请在现有续办卡确认项目范围；同样的固定清单没有重发。')
+    return
+  }
+  if(previous?.workflow.kind==='proposal'&&approvalText(question)){
+    if(mode==='propose'&&previous.workflow.source_plan){
+      const reply=codexReplyRoot(previous)
+      reply?.scrollIntoView({block:'nearest'})
+      reply?.querySelector('[data-workflow-approve]:not(:disabled)')?.focus()
+      notice('请选择「执行并自动保存」或「只生成差异」。还没有发送源码。')
+      return
+    }
+    return approveCodexWorkflow(previous,question)
+  }
+  const selection={model:$('modelChoice').value,effort:$('effortChoice').value,...(mode==='propose'?editSourceHints():{})}
+  $('modelMenu').open=false
+  const job=startCodexTurn(mode,question,'working')
+  if(mode==='propose'&&continueText(question)&&(!previous||previous.workflow.kind==='clarify'&&continueText(previous.question))){
+    job.turn.retry={type:'continue',selection}
+    return continueCodexJob(job,selection)
+  }
+  job.turn.retry={type:'optimize',selection,refine:previous?.workflow.id}
+  return runCodexTurn(job,'chat_optimize',
+    {mode,...selection,...(previous?{refine_workflow:previous.workflow.id}:{})})
+}
+function approveCodexWorkflow(source,question,reuse=null,extendedWait=false,autoWrite=false){
+  const thread=codexThread()
+  if(busy||activeCodexRun||!logged||['preparing','confirming'].includes(thread.turns.at(-1)?.status)||
+    page==='preview'||(!reuse?source!==openWorkflow():!canAddressRetry(thread,reuse)||source.workflow.id!==reuse.approvedWorkflow)||
+    source.workflow.kind!=='proposal')return
   const active=activeCodeEditor(),e=active?.e,tab=active?.tab
-  const selection={model:$('modelChoice').value,effort:$('effortChoice').value}
+  const selected=pickedSources(source)
+  if(mode==='propose'&&selected?.length===0){notice('请先确认至少一份要发送的完整源码。');return}
+  if(mode==='propose'&&source.workflow?.source_plan&&!projectProbeReady){
+    notice('请先在确认卡连接 OpenAI；连接前不会发送源码。');return
+  }
+  const selection=reuse?.retry.selection||{model:$('modelChoice').value,effort:$('effortChoice').value,
+    ...(mode==='propose'&&selected?{source_files:[...selected]}:{})}
   const pick=page==='map'?mapPick?.():null
   $('modelMenu').open=false
+  const begin=status=>{
+    const workspace=project?.workspace||''
+    const job=reuse?{kind:mode,workspace,thread,scope:hintScope,turn:reuse}:startCodexTurn(mode,question,status)
+    if(reuse){
+      const obsolete=thread.turns.slice(thread.turns.indexOf(reuse)+1).filter(oldContinueAfterTimeout)
+      for(const row of obsolete){
+        row.status='blocked';row.message='这句「继续」没有发给 Codex；请查看原回复下的重试结果。';delete row.retry
+      }
+      reuse.status=status;reuse.retrying=true;reuse.startedAt=Date.now();delete reuse.phase;delete reuse.message
+      delete reuse.projectTimeout
+      delete reuse.projectAuthRequired
+      reuse.extendedWait=mode==='propose'&&extendedWait===true
+      appendCodexActivity(reuse,'retry')
+      if(status==='working')activeCodexRun=true
+    }
+    job.turn.approvedWorkflow=source.workflow.id
+    job.turn.approvedPrompt=source.workflow.optimized_prompt
+    job.turn.originalRequirement=source.question
+    job.turn.retry={type:'execute',selection}
+    markCodexTurn(job,true)
+    return job
+  }
   if(mode==='propose'){
     if(!project){notice('请先打开项目。');return}
     if(!canModifyLesson()){notice('请先打开这条学习记录所属的项目，再修改源码。');return}
     const focus=pick?.name||recordFocus||mapFocus||tab?.saved?.name||''
     const exclude=[...openFiles.entries()].filter(([,row])=>row.draft!==row.saved.text).map(([name])=>name)
     const context=pick&&!pick.draft?{name:pick.name,snippet:pick.snippet.slice(0,2000)}:null
-    return runCodexTurn('propose',question,'project_propose_auto',{focus,exclude,context,...selection})
+    const job=begin('working')
+    return runCodexTurn(job,'project_propose_auto',{focus,exclude,context,...selection,...workflowApproval(job.turn),
+      ...(source.workflow.source_plan?{persistent_consent:persistentCodexConsent}:{}),
+      ...(!reuse&&autoWrite===true&&source.workflow.source_plan?{auto_write_policy:'ordinary-source-v1'}:{}),
+      ...(job.turn.extendedWait?{project_extended_wait:true}:{})})
   }
   if(pick){
     if(!pick.snippet.trim()||pick.snippet.length>12000){notice('请选一段 1 至 12000 字符的代码。');return}
-    return modal('确认讲解选区',
-      '<p>发送 <code>'+esc(pick.name)+'</code> 中选中的 '+pick.snippet.length+' 个字符、本次提问及同一讲解对话中的近期上下文。'+(pick.draft?'这是未保存的草稿。':'')+'</p>'+
-      '<pre class="sourcePeek">'+esc(pick.snippet)+'</pre>',()=>task(async()=>{
-        if(!project||project.workspace!==pick.workspace)throw Error('项目已切换，请重新选择。')
-        const current=await api('read',{name:pick.name})
-        const tab=openFiles.get(pick.name)
-        if(!tab||current.sha!==pick.sha||tab.draft!==pick.text)throw Error('文件或选区已变化，请重新选择，不发送旧内容。')
-        runCodexTurn('ask',question,'ask',{snippet:pick.snippet,id:0,...selection},[pick.name])
-      },'正在核对选区…'),'确认发送')
+    const job=begin('confirming')
+    job.turn.consent={kind:'snippet',pick,selection}
+    appendCodexActivity(job.turn,'source_consent')
+    markCodexTurn(job,true)
+    return
   }
   if(['map','home'].includes(page)){
     if(!project){notice('请先打开项目。');return}
     const focus=recordFocus||mapFocus||tab?.saved?.name||''
-    return task(()=>confirmFiles(question,selection,focus),'正在本地筛选源码…')
+    return prepareCodexFiles(begin('preparing'),selection,focus)
   }
   let snippet=''
   if(page==='edit'){
@@ -1554,11 +2624,14 @@ function send(){
     if(b)snippet=document.querySelector('.selectedRow span')?.textContent||[...b.before.map(r=>'- '+r.text),...b.after.map(r=>'+ '+r.text)].join('\n')
   }
   if(!snippet.trim()||snippet.length>12000){notice('请选一段 1 至 12000 字符的代码。');return}
-  return runCodexTurn('ask',question,'ask',{snippet,id:0,...selection})
+  const job=begin('working')
+  return runCodexTurn(job,'ask',{snippet,id:0,...selection,...workflowApproval(job.turn)})
 }
 async function account(action='account'){
   const r=await api(action)
   logged=r.ready&&!r.disconnected
+  if(logged)try{projectProbeReady=Boolean((await api('probe_status')).enabled)}catch{projectProbeReady=false}
+  else projectProbeReady=false
   $('account').textContent=logged?'● ChatGPT 已登录 ▾':r.disconnected?'连接 Codex ▾':'登录 ChatGPT ▾'
   return r
 }
@@ -1656,6 +2729,49 @@ $('switchAccount').onclick=()=>{
     notice(result.switched?'登录已完成，已重新读取账号和额度。':'未确认切换成功，请核对当前账号。')
   },'请在浏览器选择账号…'),'打开浏览器')
 }
+$('streamAccount').onclick=async()=>{
+  if(busy)return
+  let state
+  try{state=await api('stream_status')}catch(e){notice('无法读取流式讲解试点状态。');return}
+  if(!$('accountSheet').open)return
+  $('accountSheet').close()
+  if(state.enabled){
+    modal('停用流式讲解试点？','<p>讲解会恢复普通模式；不会更改其他应用的账号，也不会删除对话。</p>',()=>task(async()=>{
+      await api('stream_disable');notice('已停用。讲解会使用普通模式。')
+    },''),'停用试点')
+    return
+  }
+  modal('连接流式讲解试点？','<p>需要在 OpenAI 官方页面单独登录。请使用当前连接 Codex 的同一个 ChatGPT 账号；不会读取或迁移现有登录，也不会改动普通 Codex 账号。</p><p>连接本身不提交模型请求、不发送代码。只在你确认提示词和源码范围后，为「讲解」显示已收到的回复正文。没有新文本时不会模拟进度。「改代码」不受影响。</p>',()=>task(async()=>{
+    cancelRequested=false;$('cancelLogin').hidden=false;$('cancelLogin').disabled=false
+    try{
+      const result=await api('stream_login',{approved:true})
+      if(cancelRequested||result.cancelled)notice('已取消试点连接。')
+      else notice(result.enabled?'流式讲解试点已连接。':'未完成试点登录，讲解继续使用普通模式。')
+    }finally{$('cancelLogin').hidden=true;$('cancelLogin').disabled=false}
+  },'等待官方登录…'),'打开官方登录')
+}
+async function probeMenu(retrying=false){
+  if(busy)return
+  let state
+  try{state=await api('probe_status')}catch(e){notice('无法核对 OpenAI 项目连接。');return}
+  if(state.enabled){
+    projectProbeReady=true;renderCodexThread();syncCodexButtons()
+    return
+  }
+  modal('连接 OpenAI 继续项目查阅？','<p>请使用与当前 Codex 相同的 ChatGPT 账号。这是官方登录，可复用已经连接的隔离账号；不会更改普通 Codex 登录，也不会把本机源码发到登录页面。</p>'+
+    (retrying?'<p>连接后请回到当前对话，确认重试原范围。不会自动发送源码或执行。</p>':
+    '<p>登录只是建立连接。回到本项目的确认卡点执行后，Codex 才会按范围搜索及读取源码。不会自动执行、测试或写文件。</p>'),async()=>{
+    await task(async()=>{
+      cancelRequested=false;$('cancelLogin').hidden=false;$('cancelLogin').disabled=false
+      try{
+        const result=await api('probe_login',{approved:true})
+        projectProbeReady=Boolean(result.enabled)&&!cancelRequested
+        notice(projectProbeReady?(retrying?'OpenAI 已连接。请手动确认重试原范围。':'OpenAI 已连接。请核对项目范围，再点确认执行。'):'没有完成同一账号的连接；没有发送项目源码。')
+      }finally{$('cancelLogin').hidden=true;$('cancelLogin').disabled=false}
+    },'等待官方连接…')
+    renderCodexThread();syncCodexButtons()
+  },'打开官方登录')
+}
 $('disconnectAccount').onclick=()=>{
   $('accountSheet').close()
   modal('退出 Codex 账号？','<p>只断开 Learn Code 里的 Codex 账号，不会关闭软件，也不会退出其他应用或删除学习记录。</p>',()=>task(async()=>{
@@ -1674,11 +2790,18 @@ $('modify').onclick=beginChange
 $('explain').onclick=()=>setMode('ask')
 $('send').onclick=send
 $('prompt').oninput=()=>{saveCodexDraft();refreshHint()}
-$('prompt').addEventListener('compositionstart',()=>{composing=true;refreshHint()})
-$('prompt').addEventListener('compositionend',()=>{composing=false;refreshHint()})
+let lastCompositionEnd=-Infinity
+$('prompt').addEventListener('compositionstart',()=>{composing=true;lastCompositionEnd=-Infinity;refreshHint()})
+$('prompt').addEventListener('compositionend',()=>{composing=false;lastCompositionEnd=performance.now();refreshHint()})
 $('prompt').onkeydown=e=>{
   if(e.isComposing||composing||e.keyCode===229)return
-  if(e.metaKey&&e.key==='Enter'){e.preventDefault();send();return}
+  if(e.key==='Enter'&&!e.shiftKey&&!e.altKey&&!e.ctrlKey){
+    // WKWebView can dispatch compositionend just before the same IME-confirming Return.
+    if(performance.now()-lastCompositionEnd<65){e.preventDefault();return}
+    e.preventDefault()
+    if(!e.repeat)send()
+    return
+  }
   if(e.altKey||e.metaKey||e.ctrlKey||e.shiftKey||!canTakeHint)return
   if(e.key==='Tab'){e.preventDefault();takeHint()}
   if(e.key==='Escape'){e.preventDefault();dismissed=true;refreshHint()}
